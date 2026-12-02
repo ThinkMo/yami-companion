@@ -66,14 +66,14 @@ git clone https://github.com/ThinkMo/yami-companion.git && cd yami-companion && 
 
 ## DingTalk Integration (No Public Domain Needed)
 
-1. **Stream Mode Bot (DM Blackboard Photos / `@Bot` Commands)**:
+1. **Stream Mode Bot (Guardian DMs and Class Imports)**:
    - Create an internal DingTalk app, enable Bot capability, and select **Stream Mode** for message delivery;
-   - Enter `ClientId (AppKey)` and `ClientSecret` in **Guardian Web → Settings → DingTalk Integration** (or `.env`), then run `./scripts/yami_up.sh restart`.
+   - Enter `ClientId (AppKey)` and `ClientSecret` in **Guardian Web → Settings → DingTalk Integration** (or `.env`). Set `YAMI_FAMILY_ID` and the authorized DM sender IDs in `YAMI_DINGTALK_GUARDIAN_IDS`, then restart the Stream service.
 2. **Family Private Webhook Alerts**:
    - In your private family group (never in a school group), add a Custom Webhook Bot with keyword `芽米`, paste the Webhook URL into Guardian Web Settings, and click **Test Alert**.
 3. **Zero-Forwarding School Notice Auto-Sync (`dws` CLI)**:
    - Install the official [dingtalk-workspace-cli](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli) and run `dws auth login`;
-   - Copy the target conversation's `openConversationId` (`cid...`) into **Guardian Web → Settings → DingTalk Integration → Class Group ID** (comma-separated for multiple conversations), then click **Sync DingTalk Now** or let `yami-dws-poller` poll every 2 minutes automatically.
+   - For each group, add its `openConversationId` under **Guardian Web → Settings → DingTalk Integration → Class Groups and Teachers**. Choose the child and enter the DingTalk sender IDs and subjects for their teachers. Set the server's `YAMI_FAMILY_ID` to the family that owns the local DWS login. Save and choose **Sync DingTalk Now** to sync immediately, or let the poller sync every two minutes.
 
 ---
 

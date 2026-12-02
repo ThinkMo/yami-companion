@@ -61,14 +61,14 @@ git clone https://github.com/ThinkMo/yami-companion.git && cd yami-companion && 
 
 ## 钉钉接入指南（免公网域名）
 
-1. **Stream 模式机器人（单聊转发黑板照片 / `@芽米` 指令）**：
+1. **Stream 模式机器人（家长单聊与班群导入）**：
    - 在钉钉开放平台创建企业内部应用并开启「机器人」能力，**消息接收模式选择 Stream 模式**；
-   - 将 `ClientId (AppKey)`、`ClientSecret` 填入家长端 **设置 → 钉钉集成配置**（或 `.env`），重启 `./scripts/yami_up.sh restart` 即可直连。
+   - 将 `ClientId (AppKey)`、`ClientSecret` 填入家长端 **设置 → 钉钉集成配置**（或 `.env`）。在 `.env` 中设置 `YAMI_FAMILY_ID` 和可通过单聊发送指令的 `YAMI_DINGTALK_GUARDIAN_IDS`，再重启 Stream 服务。
 2. **家庭私群 Webhook 提醒**：
    - 在家庭小群（勿在学校群）添加「自定义 Webhook 机器人」，安全关键词填 `芽米`，复制 Webhook URL 填入家长端「设置」并点击「测试提醒」。
 3. **免转发自动拉取学校工作通知（`dws` CLI）**：
    - 安装官方 [dingtalk-workspace-cli](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli) 并执行 `dws auth login`；
-   - 找到目标会话的 `openConversationId`（`cid...`），填入家长端 **设置 → 钉钉集成配置 → 班级群 ID**（多个用逗号分隔），点击 **「立即同步钉钉」** 或由 `yami-dws-poller` 每 2 分钟自动拉取。
+   - 在 **设置 → 钉钉集成配置 → 班群与任课老师** 中逐个填写班群的 `openConversationId`，选择孩子，并填写任课老师的钉钉发送者 ID 和科目。服务端的 `YAMI_FAMILY_ID` 对应本机 DWS 登录账号所属的芽米家庭。保存后点击 **立即同步钉钉**，后台轮询也会每两分钟同步一次。
 
 ---
 

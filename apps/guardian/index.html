@@ -998,6 +998,7 @@
       cursor: pointer;
       box-shadow: 0 6px 18px rgba(184, 48, 48, 0.32);
     }
+
   </style>
   <style>
     /* Modern Web Guidance (tabs, card, forms, accessibility) enhancements */
@@ -1228,10 +1229,31 @@
     .rail-cal-cell {
       height: 32px;
       border-radius: 8px;
+      border: 0;
+      padding: 0;
+      font: inherit;
       display: grid;
       place-items: center;
       font-size: 0.75rem;
       font-weight: 600;
+      cursor: pointer;
+      transition: background-color 0.12s ease, box-shadow 0.12s ease;
+    }
+    .rail-cal-cell:hover {
+      filter: brightness(0.96);
+    }
+    .rail-cal-cell.is-selected {
+      background: #1A73E8 !important;
+      color: #FFFFFF !important;
+      box-shadow: 0 2px 6px rgba(26, 115, 232, 0.28);
+    }
+    .rail-cal-cell.is-empty {
+      cursor: default;
+      pointer-events: none;
+    }
+    .md-card.is-done {
+      background: #F6FBF8;
+      border-color: #CDE6D8;
     }
     .praise-kpi-grid {
       display: grid;
@@ -1279,6 +1301,7 @@
       gap: 12px;
       margin-bottom: 12px;
     }
+    [hidden] { display: none !important; }
   </style>
 </head>
 <body>
@@ -1301,8 +1324,8 @@
 
       <div class="top-bar-actions">
         <button type="button" class="student-trigger" commandfor="student-menu" command="toggle-popover" aria-haspopup="menu">
-          <span class="student-avatar" id="active-student-avatar">禾</span>
-          <span id="active-student-label">小禾 · 四年级</span>
+          <span class="student-avatar" id="active-student-avatar">芽</span>
+          <span id="active-student-label">选择孩子</span>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="m6 9 6 6 6-6"/>
           </svg>
@@ -1328,25 +1351,11 @@
     <!-- Native Top-Layer Student Switcher Popover -->
     <div id="student-menu" popover="auto" role="menu" aria-label="切换孩子档案">
       <div class="menu-heading">选择孩子档案</div>
-      <button type="button" class="menu-item" role="menuitemradio" aria-checked="true" data-stu="stu_he" onclick="selectStudent('stu_he')">
-        <span class="student-avatar">禾</span>
-        <span>小禾</span>
-        <span class="menu-item-meta">四年级 · 人教版</span>
-      </button>
-      <button type="button" class="menu-item" role="menuitemradio" aria-checked="false" data-stu="stu_le" onclick="selectStudent('stu_le')">
-        <span class="student-avatar" style="background: var(--md-sys-color-secondary);">乐</span>
-        <span>乐乐</span>
-        <span class="menu-item-meta">三年级 · 北师大版</span>
-      </button>
+      <div id="student-roster"></div>
+      <button type="button" class="menu-item" onclick="openAddStudent()">添加孩子档案</button>
       <hr class="divider" style="margin-block: 4px;" />
-      <button type="button" class="menu-item" onclick="syncActiveStudentToDevice()">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect width="14" height="20" x="5" y="2" rx="2" ry="2"/>
-          <path d="M12 18h.01"/>
-        </svg>
-        <span>将当前孩子同步到 Mosaico</span>
-      </button>
-      <button type="button" class="menu-item" onclick="seedDemo()">
+      <button type="button" class="menu-item" onclick="openDeviceSettings()">选择设备并同步当前孩子</button>
+      <button type="button" id="seed-demo-btn" hidden class="menu-item" onclick="runAction(seedDemo())">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
           <path d="M3 3v5h5"/>
@@ -1400,11 +1409,21 @@
     </nav>
 
     <!-- Main Content -->
-    <main id="main-content" class="main-area">
-      <!-- TAB 1: TODAY (1. Homework -> 2. Todo -> 3. Preview/Review/Daily Tasks -> 4. Teacher Feedback) -->
+    <section id="session-gate" class="md-card" aria-live="polite">
+      <p id="session-message">正在读取家庭档案…</p>
+      <div class="badge-row">
+        <button class="btn btn-filled btn-sm" onclick="openAccountDialog()">家长账号</button>
+        <button class="btn btn-tonal btn-sm" onclick="restartSession()">重新加载</button>
+      </div>
+    </section>
+    <main hidden id="main-content" class="main-area">
+      <!-- TAB 1: TODAY (Primary View: Today's Homework, Todos, Teacher Feedback — Historical via Right Calendar) -->
       <section id="tab-today" class="view-panel active" role="tabpanel" aria-labelledby="nav-tab-today">
         <div class="section-head">
-          <h1 class="headline-sm">今日</h1>
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+            <h1 class="headline-sm" id="today-main-heading">今日</h1>
+            <button id="btn-back-today" type="button" class="btn btn-outlined btn-sm" hidden onclick="selectTodayViewDate(null)">回到今日</button>
+          </div>
           <button type="button" class="btn btn-tonal btn-sm" onclick="loadToday()">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>
@@ -1420,99 +1439,78 @@
 
         <!-- 1. 今日作业 -->
         <div style="display: grid; gap: 12px;">
-          <h2 class="title-md">今日作业</h2>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <h2 class="title-md" id="today-hw-heading">今日作业</h2>
+            <span id="today-hw-progress" class="badge badge-neutral">0/0 已完成</span>
+          </div>
           <div id="assignments-list" class="card-grid card-grid-2"></div>
-          <details class="md-disclosure">
-            <summary>手动添加作业</summary>
-            <form style="display: grid; gap: 12px; padding-block-start: 10px;" onsubmit="addManualAssignment(event)">
-              <div class="card-grid card-grid-2">
-                <div class="field">
-                  <label class="field-label" for="man-subject">学科</label>
-                  <select id="man-subject" class="md-input">
-                    <option value="数学">数学</option>
-                    <option value="语文">语文</option>
-                    <option value="英语">英语</option>
-                    <option value="科学">科学</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label class="field-label" for="man-sub-mode">提交方式</label>
-                  <select id="man-sub-mode" class="md-input">
-                    <option value="paper_next_day">次日交纸质</option>
-                    <option value="dingtalk_online">钉钉家校本提交</option>
-                    <option value="none">无需提交</option>
-                  </select>
-                </div>
-              </div>
-              <div class="input-row">
-                <input id="man-content" class="md-input" type="text" required placeholder="例如：口算题卡第 18 页" />
-                <button type="submit" class="btn btn-filled btn-sm">添加</button>
-              </div>
-            </form>
-          </details>
         </div>
 
-        <!-- 2. 待办 -->
-        <div id="action-section" style="display: none; gap: 12px;">
-          <h2 class="title-md">待办</h2>
+        <!-- 2. 今日待办（含家校待办与设置中的自定义任务） -->
+        <div id="action-section" style="display: grid; gap: 12px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <h2 class="title-md" id="today-todo-heading">今日待办</h2>
+            <span id="today-todo-progress" class="badge badge-neutral">0/0 已完成</span>
+          </div>
           <div id="action-list" class="card-grid card-grid-2"></div>
         </div>
 
-        <!-- 3. 预习与复习（合并展示） -->
-        <article class="md-card md-card-tonal">
-          <div class="asg-header">
-            <h2 class="title-md">预习与复习</h2>
-            <div class="badge-row">
-              <span id="stage-review-badge" class="badge badge-neutral">复习 0 项</span>
-              <span id="stage-preview-badge" class="badge badge-neutral">预习 0 项</span>
-            </div>
+        <!-- 3. 复习与预习 -->
+        <div id="review-preview-section" style="display: grid; gap: 12px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <h2 class="title-md" id="today-review-heading">复习与预习</h2>
+            <span id="today-review-progress" class="badge badge-neutral">0 项</span>
           </div>
-          <div class="card-grid card-grid-2" style="margin-top: 8px;">
-            <div>
-              <h3 class="body-sm" style="font-weight: 600; color: var(--md-sys-color-on-surface); margin-bottom: 6px;">复习巩固</h3>
-              <div id="today-review-list" style="display: grid; gap: 6px;"></div>
-            </div>
-            <div>
-              <h3 class="body-sm" style="font-weight: 600; color: var(--md-sys-color-on-surface); margin-bottom: 6px;">明日预习</h3>
-              <div id="today-preview-list" style="display: grid; gap: 6px;"></div>
-            </div>
+          <div class="card-grid card-grid-2">
+            <div id="today-review-list" style="display: grid; gap: 10px;"></div>
+            <div id="today-preview-list" style="display: grid; gap: 10px;"></div>
           </div>
-        </article>
-
-        <!-- 4. 自定义任务（完整生命周期管理） -->
-        <article class="md-card">
-          <div class="asg-header" style="flex-wrap: wrap; gap: 8px;">
-            <h2 class="title-md">自定义任务</h2>
-            <div class="chip-group" role="group" aria-label="筛选自定义任务状态">
-              <button type="button" class="chip" aria-pressed="true" data-ct-filter="all" onclick="filterCustomTasks('all')">全部</button>
-              <button type="button" class="chip" aria-pressed="false" data-ct-filter="active" onclick="filterCustomTasks('active')">进行中</button>
-              <button type="button" class="chip" aria-pressed="false" data-ct-filter="paused" onclick="filterCustomTasks('paused')">已暂停</button>
-            </div>
-          </div>
-          <form class="input-row" style="margin-top: 8px;" onsubmit="createCustomTaskItem(event)">
-            <input id="custom-task-input" class="md-input" style="min-block-size: 40px;" type="text" required maxlength="120" placeholder="添加自定义任务（如：睡前阅读 20 分钟）" aria-label="自定义任务名称" />
-            <select id="custom-task-cadence" class="md-input" style="min-block-size: 40px; inline-size: auto;" aria-label="重复周期">
-              <option value="daily">每日重复</option>
-              <option value="weekdays">工作日</option>
-              <option value="once">仅今日</option>
-            </select>
-            <button type="submit" class="btn btn-filled btn-sm">新增</button>
-          </form>
-          <div id="custom-tasks-list" style="display: grid; gap: 8px; margin-top: 10px;"></div>
-        </article>
-
-        <!-- 5. 教师今日反馈 -->
-        <div class="md-card">
-          <h2 class="title-md">教师今日反馈</h2>
-          <div id="today-class-perf-list" style="display: grid; gap: 8px; margin-top: 6px;"></div>
         </div>
+
+        <!-- 4. 教师反馈 -->
+        <div style="display: grid; gap: 12px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <h2 class="title-md" id="today-feedback-heading">教师反馈</h2>
+            <span id="today-feedback-progress" class="badge badge-neutral">0 条</span>
+          </div>
+          <div id="today-class-perf-list" class="card-grid card-grid-2"></div>
+        </div>
+
+        <details id="manual-assignment-disclosure" class="md-disclosure">
+          <summary>手动添加今日作业</summary>
+          <form style="display: grid; gap: 12px; padding-block-start: 10px;" onsubmit="runAction(addManualAssignment(event))">
+            <div class="card-grid card-grid-2">
+              <div class="field">
+                <label class="field-label" for="man-subject">学科</label>
+                <select id="man-subject" class="md-input">
+                  <option value="数学">数学</option>
+                  <option value="语文">语文</option>
+                  <option value="英语">英语</option>
+                  <option value="科学">科学</option>
+                </select>
+              </div>
+              <div class="field">
+                <label class="field-label" for="man-sub-mode">提交方式</label>
+                <select id="man-sub-mode" class="md-input">
+                  <option value="paper_next_day">次日交纸质</option>
+                  <option value="dingtalk_online">钉钉家校本提交</option>
+                  <option value="none">无需提交</option>
+                </select>
+              </div>
+            </div>
+            <div class="input-row">
+              <input id="man-content" class="md-input" type="text" required minlength="2" placeholder="例如：口算题卡第 18 页" />
+              <button type="submit" class="btn btn-filled btn-sm">添加</button>
+            </div>
+          </form>
+        </details>
       </section>
 
       <!-- TAB 3: SKILL LIFECYCLE MANAGEMENT PANEL -->
       <section id="tab-skills" class="view-panel" role="tabpanel" aria-labelledby="nav-tab-skills" hidden>
         <div class="section-head">
           <h1 class="headline-sm">技能</h1>
-          <button type="button" class="btn btn-tonal btn-sm" onclick="loadStudentSkills()">刷新</button>
+          <button type="button" class="btn btn-tonal btn-sm" onclick="runAction(Promise.all([loadStudentSkills(), loadDictations()]))">刷新</button>
         </div>
 
         <div id="skills-list" class="card-grid card-grid-2"></div>
@@ -1520,11 +1518,11 @@
         <details class="md-disclosure">
           <summary>语音听写快捷发起</summary>
           <div style="display: grid; gap: 12px; padding-block-start: 10px;">
-            <form id="dict-natural-form" class="field" onsubmit="submitNaturalDictation(event)">
+            <form id="dict-natural-form" class="field" onsubmit="runAction(submitNaturalDictation(event))">
               <label class="field-label" for="dict-utterance">听写指令</label>
               <div class="input-row">
-                <input id="dict-utterance" class="md-input" type="text" required placeholder="例如：听写第3单元第4课组词" value="听写第3单元第4课组词" />
-                <button type="submit" class="btn btn-filled btn-sm">下发至芽米桌宠</button>
+                <textarea id="dict-utterance" class="md-input" rows="2" required placeholder="例如：听写第3单元第4课组词">听写第3单元第4课组词</textarea>
+                <button type="submit" id="dict-create" class="btn btn-filled btn-sm" disabled>创建听写</button>
               </div>
             </form>
             <div class="chip-group" aria-label="快捷示例">
@@ -1533,7 +1531,7 @@
             </div>
             <div id="dict-result-card" class="md-card md-card-tonal" style="display: none;">
               <div class="badge-row">
-                <span id="dict-result-badge" class="badge badge-primary">已下发至芽米桌宠</span>
+                <span id="dict-result-badge" class="badge badge-primary">听写状态</span>
                 <span id="dict-result-count" class="badge badge-neutral"></span>
               </div>
               <h3 id="dict-result-title" class="title-md"></h3>
@@ -1541,6 +1539,10 @@
             </div>
           </div>
         </details>
+        <article class="md-card">
+          <h2 class="title-md">听写进度与自查</h2>
+          <div id="dict-sessions" class="field" aria-live="polite"></div>
+        </article>
       </section>
 
       <!-- TAB 2: GROWTH (1. 成长日历 -> 2. 教师表扬看板 -> 3. 教材学情与知识点 -> 4. 习惯养成统计 -> 5. 情绪晴雨表 -> 6. 学习记忆 & 语音对话) -->
@@ -1639,6 +1641,7 @@
           </div>
           <div id="growth-subject-chips" class="chip-group" role="group" aria-label="切换学科" style="margin-top: 8px;"></div>
           <div id="growth-curriculum-units" class="card-grid card-grid-2" style="margin-top: 10px;"></div>
+          <button class="btn btn-text btn-sm" onclick="filterGrowth('knowledge')">查看知识点原始证据</button>
           <div id="growth-method-cards" class="badge-row" style="margin-top: 10px;"></div>
         </article>
 
@@ -1648,7 +1651,19 @@
             <h3 class="title-md">习惯养成统计</h3>
             <span id="habit-streak-badge" class="badge badge-primary">最高坚持 0 天</span>
           </div>
+          <button class="btn btn-text btn-sm" onclick="filterGrowth('habit')">查看习惯原始证据</button>
           <div id="habit-auto-stats" style="display: grid; gap: 10px; margin-top: 8px;"></div>
+        </article>
+
+        <article id="growth-evidence" class="md-card">
+          <h3 class="title-md">成长记录与原始证据</h3>
+          <div class="input-row"><label>类别<select class="md-input" id="growth-evidence-category" onchange="runAction(loadGrowth())">
+            <option value="">全部</option><option value="habit">习惯</option><option value="knowledge">知识</option>
+            <option value="teacher_praise">教师表扬</option><option value="class_performance">课堂表现</option></select></label>
+            <label>起始日期<input type="date" id="growth-start" class="md-input" onchange="runAction(loadGrowth())"></label>
+            <label>结束日期<input type="date" id="growth-end" class="md-input" onchange="runAction(loadGrowth())"></label>
+            <button class="btn btn-outlined btn-sm" onclick="runAction(loadGrowth(true))">导出筛选记录</button></div>
+          <div id="growth-evidence-list" class="card-grid"></div>
         </article>
 
         <!-- 5. 情绪晴雨表 -->
@@ -1658,7 +1673,7 @@
               <h3 class="title-md">情绪晴雨表</h3>
               <p id="growth-emo-disclaimer" class="body-sm">日常亲子沟通参考，非医疗诊断</p>
             </div>
-            <span id="growth-emo-risk-badge" class="badge badge-primary">情绪平稳</span>
+            <span id="growth-emo-risk-badge" class="badge badge-neutral">样本不足</span>
           </div>
           <div id="growth-emo-counts" class="badge-row" style="margin-top: 8px;"></div>
           <p id="growth-emo-tip" class="body-sm" style="margin-top: 8px; color: var(--md-sys-color-on-surface);"></p>
@@ -1682,6 +1697,8 @@
             </div>
           </div>
           <div id="conversation-list" style="display: grid; gap: 10px;"></div>
+          <div class="badge-row"><button id="conv-prev" class="btn btn-text btn-sm" hidden onclick="loadConversations(conversationOffset - 25)">上一页</button>
+            <button id="conv-next" class="btn btn-text btn-sm" hidden onclick="loadConversations(conversationOffset + 25)">下一页</button></div>
         </div>
       </section>
 
@@ -1695,11 +1712,11 @@
         <div class="md-card">
           <h2 class="title-md">学生档案</h2>
 
-          <form id="student-profile-form" style="display: grid; gap: 14px;" onsubmit="saveStudentProfile(event)">
+          <form id="student-profile-form" style="display: grid; gap: 14px;" onsubmit="runAction(saveStudentProfile(event))">
             <div class="card-grid card-grid-2">
               <div class="field">
                 <label class="field-label" for="set-name">孩子姓名 / 昵称</label>
-                <input id="set-name" class="md-input" type="text" required maxlength="24" value="小禾" />
+                <input id="set-name" class="md-input" type="text" required maxlength="24" />
               </div>
               <div class="field">
                 <label class="field-label" for="set-grade">年级</label>
@@ -1767,6 +1784,31 @@
           </form>
         </div>
 
+        <!-- Custom Tasks Management (Displayed as cards in Today when active) -->
+        <article class="md-card">
+          <div class="asg-header" style="flex-wrap: wrap; gap: 8px;">
+            <div>
+              <h2 class="title-md">自定义任务</h2>
+              <p class="body-sm">配置后，已启用的当日任务会自动展示在「今日 → 今日待办」中。</p>
+            </div>
+            <div class="chip-group" role="group" aria-label="筛选自定义任务状态">
+              <button type="button" class="chip" aria-pressed="true" data-ct-filter="all" onclick="filterCustomTasks('all')">全部</button>
+              <button type="button" class="chip" aria-pressed="false" data-ct-filter="active" onclick="filterCustomTasks('active')">进行中</button>
+              <button type="button" class="chip" aria-pressed="false" data-ct-filter="paused" onclick="filterCustomTasks('paused')">已暂停</button>
+            </div>
+          </div>
+          <form class="input-row" style="margin-top: 8px;" onsubmit="createCustomTaskItem(event)">
+            <input id="custom-task-input" class="md-input" style="min-block-size: 40px;" type="text" required maxlength="120" placeholder="添加自定义任务（如：睡前阅读 20 分钟）" aria-label="自定义任务名称" />
+            <select id="custom-task-cadence" class="md-input" style="min-block-size: 40px; inline-size: auto;" aria-label="重复周期">
+              <option value="daily">每日重复</option>
+              <option value="weekdays">工作日</option>
+              <option value="once">仅今日</option>
+            </select>
+            <button type="submit" class="btn btn-filled btn-sm">新增</button>
+          </form>
+          <div id="custom-tasks-list" style="display: grid; gap: 8px; margin-top: 10px;"></div>
+        </article>
+
         <!-- Mosaico Device Pairing Card (Account login moved to top-right dialog) -->
         <div class="md-card">
           <div class="asg-header">
@@ -1783,7 +1825,7 @@
         <!-- DingTalk Robot & Family Webhook Configuration -->
         <div class="md-card">
           <h2 class="title-md">钉钉集成配置</h2>
-          <form style="display: grid; gap: 12px;" onsubmit="saveFamilyWebhook(event)">
+          <form id="dt-form" style="display: grid; gap: 12px;" onsubmit="runAction(saveFamilyWebhook(event))"><fieldset id="dt-fields" class="field" disabled>
             <div class="card-grid card-grid-2">
               <div class="field">
                 <label class="field-label" for="set-dt-appid">钉钉机器人 AppId / AppKey</label>
@@ -1795,8 +1837,13 @@
               </div>
             </div>
             <div class="field">
-              <label class="field-label" for="set-dt-group">班级群 ID（OpenConversationId）</label>
-              <input id="set-dt-group" class="md-input" type="text" autocomplete="off" spellcheck="false" placeholder="用于拉取班级群作业与老师反馈，如：cidxxxxxxxx==" />
+              <span class="field-label">钉钉同步会话（家校本 / 工作通知 / 班群）</span>
+              <div id="set-dt-groups" class="field"></div>
+              <button class="btn btn-tonal btn-sm" type="button" onclick="addGroupRow()">添加同步会话</button>
+            </div>
+            <div class="card-grid card-grid-2">
+              <label>静默开始（家庭时间）<input id="quiet-start" class="md-input" type="time" required></label>
+              <label>静默结束（家庭时间）<input id="quiet-end" class="md-input" type="time" required></label>
             </div>
             <div class="field">
               <label class="field-label" for="set-webhook">家庭私群提醒 Webhook</label>
@@ -1804,10 +1851,14 @@
                 <input id="set-webhook" class="md-input" type="url" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." />
                 <button type="submit" class="btn btn-filled btn-sm">保存配置</button>
                 <button type="button" class="btn btn-tonal btn-sm" onclick="triggerDwsSync()">立即同步钉钉</button>
-                <button type="button" class="btn btn-outlined btn-sm" onclick="testFamilyWebhook()">测试提醒</button>
+                <button type="button" class="btn btn-outlined btn-sm" onclick="runAction(testFamilyWebhook())">测试提醒</button>
               </div>
             </div>
+            </fieldset>
           </form>
+          <button class="btn btn-text btn-sm" type="button" onclick="runAction(loadWebhookSettings())">重新读取配置</button>
+          <div id="dt-sync-sources" class="body-sm"></div>
+          <p id="dt-sync-result" class="body-sm" role="status"></p>
           <div id="webhook-alerts-list" style="display: grid; gap: 6px;"></div>
         </div>
 
@@ -1815,10 +1866,10 @@
         <div class="md-card">
           <div class="asg-header">
             <h2 class="title-md">芽米宠物小屋</h2>
-            <span id="pet-status-badge" class="badge badge-primary">宠粮币 45</span>
+            <span id="pet-status-badge" class="badge badge-primary">等待读取</span>
           </div>
 
-          <div class="pet-polaroid-layout">
+          <div id="pet-content" class="pet-polaroid-layout" hidden>
             <!-- Left: 1:1 480x480 Forest Cream Polaroid Pet House Screen -->
             <div class="pet-polaroid-screen" id="pp-screen" aria-label="芽米宠物小屋拍立得卡片">
               <div class="pp-top-card">
@@ -1904,26 +1955,25 @@
       </section>
     </main>
 
-    <!-- Right Context Panel (方案 1 · 晨光白瓷: Live Growth Calendar + Teacher Praise Board) -->
-    <aside class="context-rail" aria-label="成长日历与教师表扬概览">
+    <!-- Right Context Panel: Interactive History Calendar -->
+    <aside hidden class="context-rail" aria-label="历史日历">
       <div class="md-card" style="padding: 16px;">
-        <div class="asg-header">
-          <h3 class="title-md" style="font-size: 0.9375rem;">成长日历</h3>
-          <span id="rail-today-label" class="badge badge-primary"></span>
+        <div class="asg-header" style="align-items: center;">
+          <h3 class="title-md" style="font-size: 0.9375rem;">历史日历</h3>
+          <div style="display: flex; align-items: center; gap: 4px;">
+            <button type="button" class="btn btn-text btn-sm" style="padding: 2px 6px; min-height: 28px;" onclick="shiftRailCalendarMonth(-1)" aria-label="上个月">‹</button>
+            <span id="rail-month-label" class="body-sm" style="font-weight: 600; color: var(--md-sys-color-on-surface); min-width: 66px; text-align: center;"></span>
+            <button type="button" class="btn btn-text btn-sm" style="padding: 2px 6px; min-height: 28px;" onclick="shiftRailCalendarMonth(1)" aria-label="下个月">›</button>
+          </div>
+        </div>
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-top: 6px;">
+          <span class="body-sm">点击日期查看历史记录</span>
+          <button type="button" id="rail-today-label" class="badge badge-primary" style="border: 0; cursor: pointer;" onclick="selectTodayViewDate(null)">回到今日</button>
         </div>
         <div class="cal-weekdays" aria-hidden="true" style="margin-top: 8px;">
           <span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span>
         </div>
         <div id="rail-cal-grid" class="rail-cal-grid"></div>
-      </div>
-
-      <div class="md-card" style="padding: 16px;">
-        <div class="asg-header">
-          <h3 class="title-md" style="font-size: 0.9375rem;">教师表扬看板</h3>
-          <span id="rail-praise-badge" class="badge badge-primary">0 次</span>
-        </div>
-        <div id="rail-praise-list" style="display: grid; gap: 8px; margin-top: 8px;"></div>
-        <button type="button" class="btn btn-text btn-sm" style="margin-top: 8px; justify-self: start;" onclick="switchTab('growth')">查看完整成长档案 →</button>
       </div>
     </aside>
   </div>
@@ -1934,7 +1984,7 @@
       <h2 id="account-dialog-title" class="dialog-title" style="margin: 0;">家长账号</h2>
       <button type="button" class="btn btn-text btn-sm" onclick="document.getElementById('account-dialog').close()">关闭</button>
     </div>
-    <p id="auth-status-text" class="body-sm" style="margin-bottom: 12px;">当前为本地演示模式，登录或注册后可同步家庭数据与专属设备。</p>
+    <p id="auth-status-text" class="body-sm" style="margin-bottom: 12px;">请登录或注册家长账号。</p>
     <div id="auth-forms-box" style="display: grid; gap: 12px;">
       <div class="field">
         <label class="field-label" for="auth-account">账号（手机号或邮箱）</label>
@@ -1945,7 +1995,7 @@
         <input id="auth-password" name="password" class="md-input" type="password" autocomplete="current-password" placeholder="输入密码" />
       </div>
       <div class="dialog-actions" style="justify-content: space-between;">
-        <button id="auth-logout-btn" type="button" class="btn btn-outlined btn-sm" style="display:none;" onclick="logoutGuardian()">退出登录</button>
+        <button id="auth-logout-btn" type="button" class="btn btn-outlined btn-sm" style="display:none;" onclick="runAction(logoutGuardian())">退出登录</button>
         <div style="display: flex; gap: 8px; margin-left: auto;">
           <button type="button" class="btn btn-tonal btn-sm" onclick="registerGuardianWeb()">注册账号</button>
           <button type="button" class="btn btn-filled btn-sm" onclick="loginGuardianWeb()">登录</button>
@@ -1974,6 +2024,42 @@
         <p class="body-sm"><b>宠物小屋</b>：短按左键切换底部 3 种食物；短按右键投喂并同步扣币；长按左键返回主页。</p>
       </div>
     </div>
+  </dialog>
+
+  <dialog id="add-student-dialog" aria-labelledby="add-student-title">
+    <h2 id="add-student-title" class="dialog-title">添加孩子档案</h2>
+    <form onsubmit="runAction(addStudent(event))" class="field">
+      <label for="new-student-name">孩子姓名 / 昵称</label>
+      <input id="new-student-name" class="md-input" required maxlength="24">
+      <label for="new-student-grade">年级（1–6）</label>
+      <input id="new-student-grade" class="md-input" type="number" min="1" max="6" value="1" required>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-text" onclick="this.closest('dialog').close()">取消</button>
+        <button class="btn btn-filled">添加</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="assignment-edit" class="wide-dialog">
+    <h2 class="dialog-title">核对作业内容</h2>
+    <p id="assignment-original" class="body-sm"></p>
+    <form class="field">
+      <div id="assignment-fields" class="field">
+        <label>页码<input class="md-input" name="page_ref"></label>
+        <label>作业范围<input class="md-input" name="item_range"></label>
+        <label>截止时间（家庭时区）<input class="md-input" name="due_at" type="datetime-local"></label>
+        <label>提交方式<select class="md-input" name="submission_mode">
+          <option value="unknown">待确认</option><option value="none">无需提交</option><option value="paper_next_day">次日交纸质</option>
+          <option value="dingtalk_online">钉钉线上提交</option><option value="photo_upload">上传照片</option>
+        </select></label>
+      </div>
+      <div class="dialog-actions"><button type="button" class="btn btn-text" onclick="this.closest('dialog').close()">取消</button><button class="btn btn-filled">确认</button></div>
+    </form>
+  </dialog>
+  <dialog id="photo-dialog" class="wide-dialog">
+    <h2 class="dialog-title">提交留证</h2>
+    <img id="assignment-photo" alt="该作业的提交留证原图" style="max-width:100%; max-height:65vh; object-fit:contain">
+    <button class="btn btn-text" onclick="this.closest('dialog').close()">关闭</button>
   </dialog>
 
   <!-- Native Modal <dialog> for Destructive Confirmations (No role="dialog" / aria-modal) -->
@@ -2010,13 +2096,21 @@
   </script>
 
   <script>
-    const FAMILY_ID = 'fam_a';
-    const STUDENTS = {
-      stu_he: { name: '小禾', avatar: '禾', meta: '四年级', textbook: '人教版' },
-      stu_le: { name: '乐乐', avatar: '乐', meta: '三年级', textbook: '北师大版' },
-    };
+    const STUDENTS = Object.create(null);
+    let currentStudent = '';
+    let demoMode = false;
+    let currentTab = 'today';
+    let contextVersion = 0;
+    let authAttempt = 0;
+    let familyTimeZone = 'Asia/Shanghai';
+    const reads = new Map();
+    const profileWrites = new Map();
+    const mainPanel = document.getElementById('main-content');
+    const contextRail = document.querySelector('.context-rail');
+    const mainTemplate = mainPanel.innerHTML;
+    const railTemplate = contextRail.innerHTML;
+    class StaleContext extends Error {}
 
-    let currentStudent = 'stu_he';
     let currentGrowthCategory = '';
     let pendingConfirmAction = null;
     let snackbarTimer = null;
@@ -2034,31 +2128,73 @@
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function errorDetail(detail) {
+      if (Array.isArray(detail)) return detail.map(e => `${(e.loc || []).slice(1).join('.')} ${e.msg || ''}`.trim()).join('，');
+      return typeof detail === 'string' ? detail : '';
+    }
+
+    async function runAction(action) {
+      try { await action; }
+      catch (err) { if (!(err instanceof StaleContext)) showSnackbar(`操作失败：${err.message}`); }
     }
 
     async function api(path, opts = {}) {
+      const { binary, ...request } = opts;
+      const version = contextVersion;
       const jwt = localStorage.getItem('yami_jwt') || '';
-      const authHeaders = jwt
-        ? { 'Authorization': `Bearer ${jwt}` }
-        : { 'X-Family-Id': FAMILY_ID };
-      const res = await fetch(path, {
-        ...opts,
-        headers: {
-          'Content-Type': 'application/json',
-          ...authHeaders,
-          ...(opts.headers || {}),
-        },
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
-        throw new Error(err.detail || `HTTP ${res.status}`);
+      const key = (!request.method || request.method === 'GET') ? path.split('?')[0] : null;
+      const ticket = Symbol();
+      if (key) reads.set(key, ticket);
+      function checkContext() {
+        if (version !== contextVersion || jwt !== (localStorage.getItem('yami_jwt') || '') ||
+            (key && reads.get(key) !== ticket)) throw new StaleContext();
       }
-      return res.json();
+      try {
+        const res = await fetch(path, {
+          ...request,
+          headers: {
+            'Content-Type': 'application/json',
+            ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}),
+            ...request.headers,
+          },
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          checkContext();
+          if (res.status === 401 && jwt) {
+            localStorage.removeItem('yami_jwt');
+            restartSession();
+            showSnackbar('登录已失效，请重新登录');
+            throw new StaleContext();
+          }
+          throw new Error(errorDetail(err.detail) || `HTTP ${res.status}`);
+        }
+        const result = binary ? await res.blob() : await res.json();
+        checkContext();
+        return result;
+      } catch (err) {
+        checkContext();
+        throw err;
+      }
     }
 
+    function actionAttrs(action, ...args) {
+      return `data-action="${escapeHtml(action)}" data-args="${escapeHtml(JSON.stringify(args))}"`;
+    }
+
+    document.addEventListener('click', event => {
+      const button = event.target.closest('button[data-action]');
+      if (!button || button.disabled) return;
+      const handler = actionHandlers[button.dataset.action];
+      if (handler) runAction(handler(...JSON.parse(button.dataset.args)));
+    });
+
     function openAccountDialog() {
-      refreshAuthStatus();
+      runAction(refreshAuthStatus());
       const dlg = document.getElementById('account-dialog');
       if (dlg && typeof dlg.showModal === 'function') dlg.showModal();
     }
@@ -2076,9 +2212,9 @@
       const topBtn = document.getElementById('top-account-btn');
       const topLbl = document.getElementById('top-account-label');
       if (!jwt) {
-        if (statusEl) statusEl.textContent = '当前为本地演示模式，登录或注册后可绑定专属 Mosaico 设备。';
+        if (statusEl) statusEl.textContent = demoMode ? '本地演示模式 · 登录或注册后可绑定家庭设备。' : '请登录或注册家长账号。';
         if (logoutBtn) logoutBtn.style.display = 'none';
-        if (devList) devList.innerHTML = '';
+        if (devList) devList.textContent = '登录后输入设备屏幕上的配对码即可绑定。';
         if (topBtn) topBtn.classList.remove('is-authed');
         if (topLbl) topLbl.textContent = '家长账号';
         return;
@@ -2093,20 +2229,23 @@
           devList.innerHTML = (me.devices || []).length
             ? me.devices.map(d => `
                 <span class="badge badge-primary" style="display:inline-flex;align-items:center;gap:6px;">
-                  Mosaico ${escapeHtml(d.hardware_uid)}
-                  <button type="button" class="btn btn-text btn-sm" style="padding:0 4px;" onclick="revokeBoundDevice('${escapeHtml(d.id)}')">解绑</button>
+                  Mosaico ${escapeHtml(d.hardware_uid)} · ${escapeHtml(STUDENTS[d.active_student_id]?.name || '尚未选择孩子')}
+                  <button type="button" class="btn btn-tonal btn-sm" ${actionAttrs('syncActiveStudentToDevice', d.id, d.hardware_uid)}>同步当前孩子</button>
+                  <button type="button" class="btn btn-text btn-sm" style="padding:0 4px;" ${actionAttrs('revokeBoundDevice', d.id)}>解绑</button>
                 </span>`).join('')
             : '<span class="body-sm">尚未绑定设备，输入屏幕上的 6 位配对码即可绑定</span>';
         }
-      } catch (_) {
-        localStorage.removeItem('yami_jwt');
-        if (logoutBtn) logoutBtn.style.display = 'none';
-        if (topBtn) topBtn.classList.remove('is-authed');
-        if (topLbl) topLbl.textContent = '家长账号';
+      } catch (err) {
+        if (err instanceof StaleContext) return;
+        if (statusEl) statusEl.textContent = `账号暂时无法读取：${err.message}`;
+        if (devList) devList.textContent = '设备列表读取失败，请重试。';
+        if (logoutBtn) logoutBtn.style.display = 'inline-flex';
+        showSnackbar('账号信息读取失败，重新打开账号或点击刷新可重试');
       }
     }
 
     async function loginGuardianWeb() {
+      const attempt = ++authAttempt;
       const account = (document.getElementById('auth-account')?.value || '').trim();
       const password = document.getElementById('auth-password')?.value || '';
       if (!account || !password) return showSnackbar('请填写账号和密码');
@@ -2117,22 +2256,23 @@
           body: JSON.stringify({ account, password }),
         });
         const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        if (attempt !== authAttempt) return;
+        if (!res.ok) throw new Error(errorDetail(data.detail) || `HTTP ${res.status}`);
         localStorage.setItem('yami_jwt', data.access_token);
         document.getElementById('account-dialog')?.close();
         showSnackbar(`欢迎回来，${data.family.name}`);
-        await refreshAuthStatus();
-        await loadStudents();
-        await loadToday();
+        await restartSession();
       } catch (err) {
-        showSnackbar(`登录失败：${err.message}`);
+        if (err instanceof StaleContext) return;
+        if (attempt === authAttempt) showSnackbar(`登录失败：${err.message}`);
       }
     }
 
     async function registerGuardianWeb() {
+      const attempt = ++authAttempt;
       const account = (document.getElementById('auth-account')?.value || '').trim();
       const password = document.getElementById('auth-password')?.value || '';
-      if (!account || password.length < 6) return showSnackbar('账号至少 3 位，密码至少 6 位');
+      if (account.length < 3 || password.length < 6) return showSnackbar('账号至少 3 位，密码至少 6 位');
       try {
         const res = await fetch('/v1/auth/register', {
           method: 'POST',
@@ -2140,29 +2280,30 @@
           body: JSON.stringify({ account, password, family_name: `${account.split('@')[0]}家庭` }),
         });
         const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        if (attempt !== authAttempt) return;
+        if (!res.ok) throw new Error(errorDetail(data.detail) || `HTTP ${res.status}`);
         localStorage.setItem('yami_jwt', data.access_token);
         document.getElementById('account-dialog')?.close();
         showSnackbar(`注册成功，已创建家庭「${data.family.name}」`);
-        await refreshAuthStatus();
-        await loadStudents();
-        await loadToday();
+        await restartSession();
       } catch (err) {
-        showSnackbar(`注册失败：${err.message}`);
+        if (err instanceof StaleContext) return;
+        if (attempt === authAttempt) showSnackbar(`注册失败：${err.message}`);
       }
     }
 
     async function logoutGuardian() {
+      await api('/v1/auth/logout', {method: 'POST'});
+      ++authAttempt;
       localStorage.removeItem('yami_jwt');
-      showSnackbar('已退出登录，切回本地演示模式');
-      await refreshAuthStatus();
-      await loadStudents();
-      await loadToday();
+      document.getElementById('account-dialog').close();
+      showSnackbar('已退出登录');
+      await restartSession();
     }
 
     async function claimDeviceByCode() {
       const code = (document.getElementById('pairing-code-input')?.value || '').trim();
-      if (code.length < 4) return showSnackbar('请输入 Mosaico 屏幕上的 6 位配对码');
+      if (!/^\d{6}$/.test(code)) return showSnackbar('请输入 Mosaico 屏幕上的 6 位配对码');
       try {
         const d = await api('/v1/auth/devices/claim', {
           method: 'POST',
@@ -2172,6 +2313,7 @@
         showSnackbar(`设备 ${d.hardware_uid} 已成功绑定到当前家庭`);
         await refreshAuthStatus();
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`绑定失败：${err.message}`);
       }
     }
@@ -2182,6 +2324,7 @@
         showSnackbar('已解绑该 Mosaico 设备');
         await refreshAuthStatus();
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`解绑失败：${err.message}`);
       }
     }
@@ -2197,6 +2340,7 @@
         try {
           await action();
         } catch (err) {
+          if (err instanceof StaleContext) return;
           showSnackbar(`操作失败：${err.message}`);
         }
       }
@@ -2206,7 +2350,8 @@
       document.getElementById('confirm-dialog-title').textContent = title;
       document.getElementById('confirm-dialog-body').textContent = body;
       document.getElementById('confirm-dialog-ok').textContent = okLabel;
-      pendingConfirmAction = onConfirm;
+      const version = contextVersion;
+      pendingConfirmAction = () => version === contextVersion && onConfirm();
       confirmDialog.showModal();
     }
 
@@ -2214,6 +2359,8 @@
     let activeCurriculumSubject = 'math';
 
     function switchTab(tab) {
+      if (!currentStudent) return openAccountDialog();
+      currentTab = tab;
       document.querySelectorAll('.nav-btn').forEach((btn) => {
         const isSel = btn.dataset.tab === tab;
         btn.setAttribute('aria-selected', isSel ? 'true' : 'false');
@@ -2227,9 +2374,9 @@
         panel.hidden = !isActive;
       });
       if (tab === 'today') loadToday();
-      if (tab === 'growth') { loadGrowthAnalytics(); loadGrowth(); loadMemories(); loadConversations(); }
-      if (tab === 'skills') { loadStudentSkills(); }
-      if (tab === 'settings') { refreshAuthStatus(); loadWebhookSettings(); loadGuardianPet(); }
+      if (tab === 'growth') { loadGrowthAnalytics(); runAction(loadGrowth()); runAction(loadMemories()); loadConversations(); }
+      if (tab === 'skills') { loadStudentSkills(); runAction(loadDictations()); }
+      if (tab === 'settings') { refreshAuthStatus(); loadWebhookSettings(); loadGuardianPet(); loadCustomTasks(); }
     }
 
     function renderCurriculumSubject(subKey) {
@@ -2239,7 +2386,7 @@
       if (chipsBox) {
         chipsBox.innerHTML = cachedCurriculum.map(s => `
           <button type="button" class="chip" aria-pressed="${s.subject_key === (sub && sub.subject_key) ? 'true' : 'false'}"
-            onclick="renderCurriculumSubject('${escapeHtml(s.subject_key)}')">
+            ${actionAttrs('renderCurriculumSubject', s.subject_key)}>
             ${escapeHtml(s.subject_cn)} · ${s.progress_pct}%
           </button>
         `).join('');
@@ -2263,6 +2410,7 @@
                   <strong style="font-size:0.9rem;">第 ${u.unit_index} 单元 · ${escapeHtml(u.title)}</strong>
                   <span class="badge" style="${stStyle[u.status] || ''}">${escapeHtml(u.status_cn)}</span>
                 </div>
+                ${(u.evidence || []).map(text => `<p class="body-sm">${escapeHtml(text)}</p>`).join('')}
                 ${(u.lessons || []).length ? `<div class="body-sm" style="margin-top:4px;">${escapeHtml(u.lessons.slice(0, 4).join(' / '))}</div>` : ''}
               </article>
             `).join('')
@@ -2274,7 +2422,8 @@
     let selectedCalDate = '';
 
     function getTodayInfo() {
-      const now = new Date();
+      const isoDay = familyDateParts(new Date()).date;
+      const now = new Date(isoDay + 'T12:00:00');
       const y = now.getFullYear();
       const m = String(now.getMonth() + 1).padStart(2, '0');
       const d = String(now.getDate()).padStart(2, '0');
@@ -2336,7 +2485,7 @@
       const exText = dayObj.extra_total > 0
         ? ` · 额外任务 ${dayObj.extra_done}/${dayObj.extra_total}${dayObj.extra_completed ? '（已完成）' : '（进行中）'}`
         : '';
-      detailEl.innerHTML = `${escapeHtml(dayObj.date)}${isTodayTag}：${escapeHtml(hwText)}${escapeHtml(exText)} <button type="button" class="btn btn-text btn-sm" style="padding:0 6px;vertical-align:baseline;" onclick="filterConversationsByDate('${escapeHtml(dayObj.date)}')">查看当天对话 →</button>`;
+      detailEl.innerHTML = `${escapeHtml(dayObj.date)}${isTodayTag}：${escapeHtml(hwText)}${escapeHtml(exText)} <button type="button" class="btn btn-text btn-sm" style="padding:0 6px;vertical-align:baseline;" ${actionAttrs('filterConversationsByDate', dayObj.date)}>查看当天对话 →</button>`;
     }
 
     function filterConversationsByDate(dateStr) {
@@ -2346,12 +2495,52 @@
       document.getElementById('conversation-list')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
 
+    let selectedTodayViewDate = null;
+
+    function selectTodayViewDate(dateStr) {
+      const today = getTodayInfo();
+      selectedTodayViewDate = (!dateStr || dateStr === today.iso) ? null : dateStr;
+      if (currentTab !== 'today') {
+        switchTab('today');
+      } else {
+        loadToday();
+      }
+      if (!selectedTodayViewDate) {
+        const picker = document.getElementById('growth-month-picker');
+        if (picker && picker.value !== today.monthStr) {
+          picker.value = today.monthStr;
+          loadGrowthAnalytics();
+          return;
+        }
+      }
+      document.querySelectorAll('#rail-cal-grid .rail-cal-cell[data-date]').forEach((btn) => {
+        const activeDate = selectedTodayViewDate || today.iso;
+        btn.classList.toggle('is-selected', btn.dataset.date === activeDate);
+      });
+    }
+
+    function shiftRailCalendarMonth(delta) {
+      const today = getTodayInfo();
+      const picker = document.getElementById('growth-month-picker');
+      const cur = (picker && picker.value) || today.monthStr;
+      const [y, m] = cur.split('-').map(Number);
+      const dt = new Date(Date.UTC(y, (m - 1) + delta, 1));
+      const nextMonth = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}`;
+      if (picker) picker.value = nextMonth;
+      loadGrowthAnalytics();
+    }
+
     function renderMonthlyCalendar(cal) {
       const today = getTodayInfo();
       const todayLbl = document.getElementById('growth-today-label');
       if (todayLbl) todayLbl.textContent = today.label;
       const railTodayLbl = document.getElementById('rail-today-label');
-      if (railTodayLbl) railTodayLbl.textContent = `${today.monthNum}月${today.dayNum}日`;
+      if (railTodayLbl) railTodayLbl.textContent = `今日 · ${today.monthNum}月${today.dayNum}日`;
+      const railMonthLbl = document.getElementById('rail-month-label');
+      if (railMonthLbl && cal && cal.month) {
+        const [ry, rm] = cal.month.split('-').map(Number);
+        railMonthLbl.textContent = `${ry}年${rm}月`;
+      }
       const grid = document.getElementById('growth-cal-grid');
       const railGrid = document.getElementById('rail-cal-grid');
       const picker = document.getElementById('growth-month-picker');
@@ -2365,17 +2554,19 @@
       const railCells = [];
       for (let i = 0; i < padCount; i++) {
         cells.push('<div class="cal-cell is-empty" aria-hidden="true"></div>');
-        railCells.push('<div class="rail-cal-cell"></div>');
+        railCells.push('<div class="rail-cal-cell is-empty" aria-hidden="true"></div>');
       }
+      const activeRailDate = selectedTodayViewDate || today.iso;
       for (const d of cachedCalendarDays) {
         const lv = Math.max(0, Math.min(4, Number(d.level || 0)));
         const isToday = d.date === today.iso;
+        const isRailSelected = d.date === activeRailDate;
         const dot = d.extra_total > 0 ? '<span class="cal-extra-dot" title="有额外任务"></span>' : '';
         const todayTag = isToday ? '<span class="cal-today-tag">今</span>' : '';
         const pctLabel = d.homework_total > 0 ? `${d.homework_pct}%` : '·';
         cells.push(`
           <button type="button" class="cal-cell cal-lv-${lv} ${isToday ? 'is-today' : ''} ${selectedCalDate === d.date ? 'is-selected' : ''}"
-            data-date="${escapeHtml(d.date)}" onclick="selectCalendarDay('${escapeHtml(d.date)}')"
+            data-date="${escapeHtml(d.date)}" ${actionAttrs('selectCalendarDay', d.date)}
             title="${escapeHtml(d.date)} 作业 ${d.homework_done}/${d.homework_total}">
             ${todayTag}${dot}
             <span class="cal-day-num">${d.day}</span>
@@ -2383,10 +2574,12 @@
           </button>
         `);
         railCells.push(`
-          <div class="rail-cal-cell cal-lv-${lv}" style="${isToday ? 'outline:2px solid #1A73E8;outline-offset:-2px;' : ''}"
+          <button type="button" class="rail-cal-cell cal-lv-${lv} ${isRailSelected ? 'is-selected' : ''}"
+            data-date="${escapeHtml(d.date)}" ${actionAttrs('selectTodayViewDate', d.date)}
+            style="${isToday && !isRailSelected ? 'outline:2px solid #1A73E8;outline-offset:-2px;' : ''}"
             title="${escapeHtml(d.date)} 作业 ${d.homework_done}/${d.homework_total}">
             ${isToday ? `${d.day}今` : d.day}
-          </div>
+          </button>
         `);
       }
       if (grid) grid.innerHTML = cells.join('');
@@ -2394,9 +2587,8 @@
       const activeDay = cachedCalendarDays.find(x => x.date === selectedCalDate)
         || cachedCalendarDays.find(x => x.date === today.iso)
         || [...cachedCalendarDays].reverse().find(x => x.homework_total > 0 || x.extra_total > 0);
-      if (activeDay) {
-        selectCalendarDay(activeDay.date);
-      }
+      if (activeDay) selectCalendarDay(activeDay.date);
+      else document.getElementById('growth-cal-detail').textContent = '点击日期查看当天记录';
     }
 
     let cachedPraiseBoard = null;
@@ -2430,7 +2622,7 @@
       if (chipsEl) {
         chipsEl.innerHTML = subjs.map(s => {
           const cnt = s === '全部' ? b.total_count : ((b.subject_counts || []).find(x => x.subject === s)?.count || 0);
-          return `<button type="button" class="chip" aria-pressed="${activePraiseSubject === s ? 'true' : 'false'}" onclick="filterPraiseSubject('${escapeHtml(s)}')">${escapeHtml(s)} (${cnt})</button>`;
+          return `<button type="button" class="chip" aria-pressed="${activePraiseSubject === s ? 'true' : 'false'}" ${actionAttrs('filterPraiseSubject', s)}>${escapeHtml(s)} (${cnt})</button>`;
         }).join('');
       }
       const filtered = activePraiseSubject === '全部'
@@ -2447,8 +2639,8 @@
                     <span class="body-sm">${escapeHtml(it.teacher_name)} · ${escapeHtml(it.date)} · ${escapeHtml(it.source)}</span>
                   </div>
                   <div class="badge-row">
-                    ${it.verified ? '<span class="badge badge-primary">已确认</span>' : `<button type="button" class="btn btn-tonal btn-sm" onclick="verifyClassPerformance('${escapeHtml(it.id)}')">确认</button>`}
-                    <button type="button" class="btn btn-text btn-sm" style="color: var(--md-sys-color-error);" onclick="confirmDeleteGrowth('${escapeHtml(it.id)}', '${escapeHtml(it.title)}')">删除</button>
+                    ${it.verified ? '<span class="badge badge-primary">已确认</span>' : `<button type="button" class="btn btn-tonal btn-sm" ${actionAttrs('verifyClassPerformance', it.id)}>确认</button>`}
+                    <button type="button" class="btn btn-text btn-sm" style="color: var(--md-sys-color-error);" ${actionAttrs('confirmDeleteGrowth', it.id, it.title)}>删除</button>
                   </div>
                 </div>
                 <p class="body-sm" style="color: var(--md-sys-color-on-surface);">${escapeHtml(it.content)}</p>
@@ -2458,7 +2650,7 @@
                   <p class="body-sm" style="margin-block-end: 8px;">${escapeHtml(it.evidence || '')}</p>
                   <div class="input-row">
                     <input id="note-${escapeHtml(it.id)}" class="md-input" style="min-block-size: 38px;" placeholder="写一条家长备注…" value="${escapeHtml(it.parent_note || '')}" />
-                    <button type="button" class="btn btn-tonal btn-sm" onclick="saveGrowthNote('${escapeHtml(it.id)}')">保存</button>
+                    <button type="button" class="btn btn-tonal btn-sm" ${actionAttrs('saveGrowthNote', it.id)}>保存</button>
                   </div>
                 </details>
               </div>
@@ -2493,8 +2685,9 @@
         document.getElementById('praise-title').value = '';
         document.getElementById('praise-content').value = '';
         showSnackbar('已记入教师表扬看板');
-        loadGrowthAnalytics();
+        await Promise.all([loadGrowthAnalytics(), loadGrowth()]);
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`保存失败：${err.message}`);
       }
     }
@@ -2509,10 +2702,10 @@
         <div class="setting-row" style="padding-block: 8px;">
           <div class="setting-info">
             <strong style="font-size: 0.875rem;">${escapeHtml(t.title)}</strong>
-            <span class="body-sm" style="margin-left: 6px;">${cadenceLabels[t.cadence] || t.cadence}</span>
+            <span class="body-sm" style="margin-left: 6px;">${escapeHtml(cadenceLabels[t.cadence] || t.cadence)}</span>
           </div>
           <div class="badge-row">
-            <span class="badge ${t.done_today ? 'badge-primary' : 'badge-neutral'}">${t.done_today ? '今日已打卡' : '今日未打卡'}</span>
+            <span class="badge ${t.done_today ? 'badge-primary' : 'badge-neutral'}">${t.done_today ? '今日已打卡' : t.scheduled_today ? '今日未打卡' : '今日无需打卡'}</span>
             <span class="badge badge-primary">连胜 ${t.streak_days || 0} 天</span>
           </div>
         </div>
@@ -2523,7 +2716,7 @@
           <div class="praise-kpi-box"><div class="body-sm">今日自定义任务</div><div class="praise-kpi-num">${hs.done_today_count || 0} / ${hs.active_task_count || 0}</div></div>
           <div class="praise-kpi-box"><div class="body-sm">最长连胜</div><div class="praise-kpi-num">${hs.max_streak_days || 0} 天</div></div>
         </div>
-        ${rows || '<p class="body-sm">在「今日 → 自定义任务」新增每日习惯后，这里将自动统计坚持天数。</p>'}
+        ${rows || '<p class="body-sm">在「设置 → 自定义任务」新增每日习惯后，这里将自动统计坚持天数。</p>'}
       `;
     }
 
@@ -2555,6 +2748,7 @@
             ? extras.map(t => `<span class="badge ${t.done ? 'badge-primary' : 'badge-neutral'}">${t.done ? '已完成' : '待完成'} · ${escapeHtml(t.kind)}：${escapeHtml(t.title)}</span>`).join('')
             : '';
         }
+        if (d.timezone) familyTimeZone = d.timezone;
         if (d.monthly_calendar) {
           renderMonthlyCalendar(d.monthly_calendar);
         }
@@ -2581,7 +2775,7 @@
         const tipEl = document.getElementById('growth-emo-tip');
         if (riskEl) {
           const rMap = { high: ['需关注倾听', 'badge-warn'], attention: ['轻度压力', 'badge-warn'], normal: ['情绪平稳', 'badge-primary'] };
-          const [txt, cls] = rMap[emo.highest_risk || 'normal'] || rMap.normal;
+          const [txt, cls] = rMap[emo.highest_risk] || ['样本不足', 'badge-neutral'];
           riskEl.textContent = txt;
           riskEl.className = `badge ${cls}`;
         }
@@ -2589,15 +2783,19 @@
           cntEl.innerHTML = (emo.mood_counts || []).map(m => `<span class="badge badge-neutral">${escapeHtml(m.label)} ${m.count}</span>`).join('');
         }
         if (tipEl) tipEl.textContent = emo.latest_parent_tip ? `建议：${emo.latest_parent_tip}` : '';
-      } catch (_) {}
+      } catch (err) {
+        if (err instanceof StaleContext) return;
+        document.getElementById('growth-daily-summary').textContent = `成长统计读取失败：${err.message}。点击刷新可重试。`;
+      }
     }
 
     async function verifyClassPerformance(growthId) {
       try {
         await api(`/v1/guardian/students/${currentStudent}/growth/${growthId}/verify`, { method: 'POST' });
         showSnackbar('已确认并记入正式成长档案');
-        await loadToday();
+        await Promise.all([loadToday(), loadGrowthAnalytics(), loadGrowth()]);
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`确认失败：${err.message}`);
       }
     }
@@ -2607,6 +2805,7 @@
       if (!box) return;
       try {
         const d = await api(`/v1/guardian/students/${currentStudent}/skills`);
+        document.getElementById('dict-create').disabled = !d.skills?.find(s => s.name === 'voice-dictation')?.enabled;
         box.innerHTML = (d.skills || []).map(s => `
           <article class="md-card ${s.enabled ? '' : 'md-card-tonal'}">
             <div class="asg-header">
@@ -2620,13 +2819,14 @@
             <div class="badge-row" style="justify-content:space-between;align-items:center;margin-top:8px;">
               <span class="badge badge-neutral">${s.is_core ? '核心技能' : '可选技能'}</span>
               <button type="button" class="btn ${s.enabled ? 'btn-outlined' : 'btn-filled'} btn-sm"
-                onclick="toggleStudentSkill('${escapeHtml(s.name)}', ${!s.enabled})">
+                ${actionAttrs('toggleStudentSkill', s.name, !s.enabled)}>
                 ${s.enabled ? '暂停' : '启用'}
               </button>
             </div>
           </article>
         `).join('');
       } catch (err) {
+        if (err instanceof StaleContext) return;
         box.innerHTML = `<div class="md-card md-card-tonal"><p class="body-sm">技能列表加载失败（${escapeHtml(err.message)}），请确认后端服务已重启至最新版本。</p></div>`;
       }
     }
@@ -2640,23 +2840,128 @@
         showSnackbar(`${skillName} 已${nextEnabled ? '启用' : '暂停'}`);
         await loadStudentSkills();
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`操作失败：${err.message}`);
       }
     }
 
-    function selectStudent(stuId) {
-      currentStudent = stuId;
-      renderStudentProfileForm();
-      const menu = document.getElementById('student-menu');
-      if (menu && typeof menu.hidePopover === 'function') {
-        try { menu.hidePopover(); } catch (_) {}
+    function closeStudentMenu() {
+      document.getElementById('student-menu').hidePopover?.();
+    }
+
+    function clearContext() {
+      ++contextVersion;
+      reads.clear();
+      currentStudent = '';
+      mainPanel.hidden = contextRail.hidden = true;
+      mainPanel.innerHTML = mainTemplate;
+      contextRail.innerHTML = railTemplate;
+      cachedCurriculum = [];
+      cachedCalendarDays = [];
+      cachedPraiseBoard = null;
+      selectedCalDate = '';
+      selectedTodayViewDate = null;
+      currentGrowthCategory = '';
+      activePraiseSubject = '全部';
+      activeCurriculumSubject = 'math';
+      currentCustomTaskFilter = 'all';
+      activeFoodSlot = 0;
+      conversationOffset = 0;
+      pendingConfirmAction = null;
+      document.querySelectorAll('dialog[open]').forEach(d => d.close());
+      document.getElementById('active-student-label').textContent = '选择孩子';
+      document.getElementById('active-student-avatar').textContent = '芽';
+      document.getElementById('session-message').textContent = '正在读取家庭档案…';
+      document.getElementById('session-gate').hidden = false;
+    }
+
+    function renderRoster() {
+      document.getElementById('student-roster').innerHTML = Object.entries(STUDENTS).map(([id, s]) => `
+        <button type="button" class="menu-item" role="menuitemradio" aria-checked="${id === currentStudent}" ${actionAttrs('selectStudent', id)}>
+          <span class="student-avatar">${escapeHtml(s.name.slice(-1))}</span><span>${escapeHtml(s.name)}</span>
+          <span class="menu-item-meta">${escapeHtml(GRADE_LABELS[s.grade])} · ${escapeHtml(s.subject_textbooks?.math || s.textbook_version)}</span>
+        </button>`).join('');
+    }
+
+    async function selectStudent(stuId) {
+      if (!Object.hasOwn(STUDENTS, stuId)) return;
+      closeStudentMenu();
+      clearContext();
+      const version = contextVersion;
+      const pendingWrite = profileWrites.get(profileKey(stuId));
+      if (pendingWrite) {
+        await pendingWrite.catch(() => {});
+        if (version !== contextVersion) return;
+        await loadStudents();
+        if (version !== contextVersion) return;
       }
-      loadToday();
-      loadGrowthAnalytics();
-      loadConversations();
-      loadStudentSkills();
-      loadMemories();
-      showSnackbar(`已切换至 ${STUDENTS[stuId]?.name || stuId} 的档案`);
+      currentStudent = stuId;
+      mainPanel.hidden = contextRail.hidden = false;
+      document.getElementById('session-gate').hidden = true;
+      renderRoster();
+      runAction(renderStudentProfileForm());
+      switchTab(currentTab);
+      if (currentTab !== 'growth') loadGrowthAnalytics();
+    }
+
+    function profileKey(studentId) {
+      return JSON.stringify([localStorage.getItem('yami_jwt'), studentId]);
+    }
+
+    async function restartSession(preferredStudent = '') {
+      clearContext();
+      for (const id of Object.keys(STUDENTS)) delete STUDENTS[id];
+      renderRoster();
+      familyTimeZone = 'Asia/Shanghai';
+      demoMode = false;
+      document.getElementById('auth-password').value = '';
+      document.getElementById('auth-account').value = '';
+      document.getElementById('top-account-label').textContent = '家长账号';
+      document.getElementById('top-account-btn').classList.remove('is-authed');
+      document.getElementById('auth-status-text').textContent = '正在读取账号…';
+      document.getElementById('auth-logout-btn').style.display = 'none';
+      document.getElementById('seed-demo-btn').hidden = true;
+      try {
+        demoMode = (await api('/v1/guardian/mode')).demo_mode === true;
+        const authed = Boolean(localStorage.getItem('yami_jwt'));
+        document.getElementById('seed-demo-btn').hidden = !demoMode || authed;
+        if (!authed && !demoMode) {
+          document.getElementById('session-message').textContent = '登录家长账号后即可查看孩子档案。';
+          return;
+        }
+        await loadStudents();
+        const id = Object.hasOwn(STUDENTS, preferredStudent) ? preferredStudent : Object.keys(STUDENTS)[0];
+        if (id) await selectStudent(id);
+        else document.getElementById('session-message').textContent = '暂无孩子档案，请在上方菜单中添加孩子。';
+        await refreshAuthStatus();
+      } catch (err) {
+        if (err instanceof StaleContext) return;
+        document.getElementById('session-message').textContent = `家庭档案读取失败：${err.message}。请重新加载。`;
+      }
+    }
+
+    function openAddStudent() {
+      closeStudentMenu();
+      if (!localStorage.getItem('yami_jwt') && !demoMode) return openAccountDialog();
+      const dlg = document.getElementById('add-student-dialog');
+      dlg.querySelector('form').reset();
+      dlg.showModal();
+    }
+
+    async function addStudent(event) {
+      event.preventDefault();
+      const name = document.getElementById('new-student-name').value.trim();
+      const grade = Number(document.getElementById('new-student-grade').value);
+      if (!name) return showSnackbar('请填写孩子姓名');
+      const row = await api('/v1/guardian/students', {method: 'POST', body: JSON.stringify({name, grade})});
+      await restartSession(row.student_id);
+    }
+
+    function openDeviceSettings() {
+      closeStudentMenu();
+      if (!currentStudent || !localStorage.getItem('yami_jwt')) return openAccountDialog();
+      switchTab('settings');
+      document.getElementById('pairing-code-input').focus();
     }
 
     async function seedDemo() {
@@ -2665,9 +2970,7 @@
         try { menu.hidePopover(); } catch (_) {}
       }
       await api('/v1/guardian/dev/seed-demo', { method: 'POST' });
-      await loadToday();
-      await loadGrowth();
-      await loadMemories();
+      await restartSession(currentStudent);
       showSnackbar('演示数据已刷新');
     }
 
@@ -2678,156 +2981,253 @@
         child_said_done: ['孩子口述已交', 'badge-neutral'],
         needs_parent: ['待家长核对提交', 'badge-warn'],
         not_yet: ['尚未提交', 'badge-neutral'],
+        pending: ['待提交', 'badge-neutral'],
+        none: ['无需提交', 'badge-neutral'],
       };
       const [label, cls] = map[status] || ['待提交', 'badge-neutral'];
       return `<span class="badge ${cls}">${label}</span>`;
     }
 
     async function loadToday() {
-      loadCustomTasks();
       try {
-        const data = await api(`/v1/guardian/students/${currentStudent}/today`);
+        const dateQuery = selectedTodayViewDate ? `?target_date=${encodeURIComponent(selectedTodayViewDate)}` : '';
+        const [data, customTasks] = await Promise.all([
+          api(`/v1/guardian/students/${currentStudent}/today${dateQuery}`),
+          selectedTodayViewDate
+            ? Promise.resolve([])
+            : api(`/v1/guardian/students/${currentStudent}/custom-tasks?status=active`).catch(() => []),
+        ]);
+        if (data.timezone) familyTimeZone = data.timezone;
+        const isToday = data.is_today !== false;
+        const viewDateStr = data.selected_date || data.today_date || '';
+        const [, mo, dy] = String(viewDateStr).split('-');
+        const dateLabel = mo && dy ? `${Number(mo)}月${Number(dy)}日` : '今日';
+
+        const mainHeading = document.getElementById('today-main-heading');
+        const backBtn = document.getElementById('btn-back-today');
+        if (mainHeading) mainHeading.textContent = isToday ? `今日 · ${dateLabel}` : `历史记录 · ${dateLabel}`;
+        if (backBtn) backBtn.hidden = isToday;
+
+        const hwHeading = document.getElementById('today-hw-heading');
+        const todoHeading = document.getElementById('today-todo-heading');
+        const fbHeading = document.getElementById('today-feedback-heading');
+        if (hwHeading) hwHeading.textContent = isToday ? '今日作业' : `${dateLabel} 作业`;
+        if (todoHeading) todoHeading.textContent = isToday ? '今日待办' : `${dateLabel} 待办`;
+        if (fbHeading) fbHeading.textContent = isToday ? '教师反馈' : `${dateLabel} 教师反馈`;
+
         const banner = document.getElementById('sync-banner');
         const syncText = document.getElementById('sync-text');
-        banner.classList.toggle('is-warn', Boolean(data.stale_warning));
-        syncText.textContent = data.stale_warning
-          ? `同步提示：${data.stale_warning}`
-          : `钉钉班级群同步正常 · ${data.student_name} 今日共 ${data.assignments.length} 项作业`;
+        const syncStatus = syncLabels[data.sync_status] || data.sync_status || '暂无同步记录';
+        banner.classList.toggle('is-warn', Boolean(data.stale_warning) || !['ok', 'no_new'].includes(data.sync_status));
+        syncText.textContent = isToday
+          ? [syncStatus, data.stale_warning, data.last_sync_at && formatLocalDateTime(data.last_sync_at), `${data.student_name} 今日共 ${data.assignments.length} 项作业`].filter(Boolean).join(' · ')
+          : `正在查看 ${data.student_name} ${dateLabel} 的历史记录（点击右侧日历可切换日期）`;
 
-        const actionSection = document.getElementById('action-section');
-        const actionList = document.getElementById('action-list');
-        if (data.needs_action.length > 0) {
-          actionSection.style.display = 'grid';
-          actionList.innerHTML = data.needs_action.map((a) => `
-            <article class="md-card md-card-attention">
-              <div class="asg-header">
-                <div>
-                  <h3 class="asg-title">${escapeHtml(a.subject)} · ${escapeHtml(a.page_ref || a.item_range || '待核对')}</h3>
-                  <div class="asg-meta">${escapeHtml(a.content)}</div>
-                </div>
-                <span class="badge badge-warn">待确认</span>
-              </div>
-              <div class="badge-row">
-                ${a.submission_status === 'needs_parent'
-                  ? `<button type="button" class="btn btn-filled btn-sm" onclick="confirmSub('${escapeHtml(a.id)}')">确认已提交</button>`
-                  : ''}
-                ${a.needs_parent_confirm
-                  ? `<button type="button" class="btn btn-tonal btn-sm" onclick="confirmUnclear('${escapeHtml(a.id)}')">已核对内容</button>`
-                  : ''}
-              </div>
-            </article>
-          `).join('');
-        } else {
-          actionSection.style.display = 'none';
-          actionList.innerHTML = '';
-        }
-
-        // Populate 3-Stage Learning Flow (Review & Preview) + Class Group Praise
-        const stages = data.stages || {};
-        const revItems = stages.review || [];
-        const preItems = stages.preview || [];
-        const perfItems = data.class_performances || [];
-        const revBadge = document.getElementById('stage-review-badge');
-        const preBadge = document.getElementById('stage-preview-badge');
-        const revBox = document.getElementById('today-review-list');
-        const preBox = document.getElementById('today-preview-list');
-        const perfBox = document.getElementById('today-class-perf-list');
-        if (revBadge) revBadge.textContent = `复习 ${revItems.length} 项`;
-        if (preBadge) preBadge.textContent = `预习 ${preItems.length} 项`;
-        if (revBox) {
-          revBox.innerHTML = revItems.length
-            ? revItems.map(r => `<div class="body-sm">• <b>${escapeHtml(r.method_note || r.topic_id)}</b>（${escapeHtml(r.status)}）</div>`).join('')
-            : '<div class="body-sm">今日暂无待巩固复练题</div>';
-        }
-        if (preBox) {
-          preBox.innerHTML = preItems.length
-            ? preItems.map(p => `<div class="body-sm">• <b>${escapeHtml(p.subject)}</b>：${escapeHtml(p.content)}</div>`).join('')
-            : '<div class="body-sm">暂无指定预习任务，可由孩子语音对芽米说「预习第几课」</div>';
-        }
-        if (perfBox) {
-          perfBox.innerHTML = perfItems.length
-            ? perfItems.map(p => `
-                <div class="badge-row" style="justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--md-sys-color-outline-variant);">
-                  <div>
-                    <span class="badge ${p.category === 'teacher_praise' ? 'badge-primary' : 'badge-neutral'}">${p.category === 'teacher_praise' ? '老师表扬' : '课堂反馈'}</span>
-                    <span class="body-sm" style="margin-left:6px;color:var(--md-sys-color-on-surface);">${escapeHtml(p.content)}</span>
-                  </div>
-                  ${p.verified
-                    ? '<span class="badge badge-primary">已确认</span>'
-                    : `<button type="button" class="btn btn-tonal btn-sm" onclick="verifyClassPerformance('${escapeHtml(p.id)}')">确认记入成长</button>`}
-                </div>`).join('')
-            : '<div class="body-sm">今日暂无班级群表扬或课堂反馈记录（可在钉钉群转发消息自动同步）</div>';
-        }
-
-        const list = document.getElementById('assignments-list');
-        if (data.assignments.length === 0) {
-          list.innerHTML = `<div class="md-card md-card-tonal"><p class="body-sm">暂无作业记录。可在右上角档案菜单点击「刷新演示数据」。</p></div>`;
-          return;
-        }
-        list.innerHTML = data.assignments.map((a) => `
-          <article class="md-card">
+        // 1. 作业卡片（已完成 / 未完成状态）
+        const submissionLabels = {none: '无需提交', paper_next_day: '次日交纸质', dingtalk_online: '钉钉线上提交', oral: '口头提交', unknown: '待确认', photo_upload: '上传照片'};
+        const renderAsgCard = (a) => `
+          <article class="md-card ${a.completed ? 'is-done' : ''}">
             <div class="asg-header">
               <div>
                 <h3 class="asg-title">${escapeHtml(a.subject)} · ${escapeHtml(a.page_ref || '课内作业')}</h3>
                 <div class="asg-meta">${escapeHtml(a.content)}</div>
+                <div class="body-sm">${escapeHtml([a.item_range, a.due_at && ('截止 ' + formatLocalDateTime(a.due_at)), submissionLabels[a.submission_mode]].filter(Boolean).join(' · '))}</div>
               </div>
+              <span class="badge ${a.completed ? 'badge-primary' : 'badge-neutral'}">${a.completed ? '已完成' : '未完成'}</span>
             </div>
             <div class="badge-row" style="justify-content: space-between; align-items: center;">
               <div class="badge-row">
-                <span class="badge ${a.completed ? 'badge-primary' : 'badge-neutral'}">${a.completed ? '已写完' : '进行中'}</span>
                 ${submissionBadge(a.submission_status)}
               </div>
               <div class="badge-row">
-                <button type="button" class="btn ${a.completed ? 'btn-outlined' : 'btn-tonal'} btn-sm"
-                  onclick="toggleAssignmentCompleted('${escapeHtml(a.id)}', ${!a.completed})">
+                ${['pending', 'not_yet', 'needs_parent', 'child_said_done', 'photo'].includes(a.submission_status) ? `<button type="button" class="btn btn-tonal btn-sm" ${actionAttrs('confirmSub', a.id)}>确认已提交</button>` : ''}
+                ${a.has_photo ? `<button type="button" class="btn btn-outlined btn-sm" ${actionAttrs('viewAssignmentPhoto', a.id)}>查看留证原图</button>` : ''}
+                <button type="button" class="btn ${a.completed ? 'btn-outlined' : 'btn-filled'} btn-sm"
+                  ${actionAttrs('toggleAssignmentCompleted', a.id, !a.completed)}>
                   ${a.completed ? '取消完成' : '标记完成'}
                 </button>
-                <button type="button" class="btn btn-text btn-sm" onclick="deleteAssignment('${escapeHtml(a.id)}')">删除</button>
+                <button type="button" class="btn btn-text btn-sm" ${actionAttrs('deleteAssignment', a.id)}>删除</button>
               </div>
             </div>
           </article>
-        `).join('');
+        `;
+        const hwDone = data.assignments.filter(a => a.completed).length;
+        const hwProg = document.getElementById('today-hw-progress');
+        if (hwProg) hwProg.textContent = `${hwDone}/${data.assignments.length} 已完成`;
+        const list = document.getElementById('assignments-list');
+        list.innerHTML = data.assignments.length
+          ? data.assignments.map(renderAsgCard).join('')
+          : `<div class="md-card md-card-tonal"><p class="body-sm">${isToday ? '今日暂无作业。' : `${dateLabel} 暂无作业记录。`}</p></div>`;
+
+        // 2. 待办卡片（合并当日家校待办/核对项 + 设置中已启用的自定义任务）
+        const todoMap = new Map();
+        for (const n of (data.needs_action || [])) todoMap.set(n.id, n);
+        for (const n of (data.day_notices || [])) if (!todoMap.has(n.id)) todoMap.set(n.id, n);
+        const noticeTodos = Array.from(todoMap.values());
+        const activeCustomTodos = isToday
+          ? (customTasks || []).filter(t => t.status === 'active' && t.scheduled_today)
+          : [];
+        const cadenceLabels = { daily: '每日重复', weekdays: '工作日', once: '仅今日' };
+
+        const todoCards = [
+          ...noticeTodos.map((a) => `
+            <article class="md-card ${a.completed ? 'is-done' : 'md-card-attention'}">
+              <div class="asg-header">
+                <div>
+                  <h3 class="asg-title">${escapeHtml(a.subject)} · ${escapeHtml(a.page_ref || a.item_range || '家长待办')}</h3>
+                  <div class="asg-meta">${escapeHtml(a.content)}</div>
+                </div>
+                <span class="badge ${a.completed ? 'badge-primary' : 'badge-warn'}">${a.completed ? '已完成' : '未完成'}</span>
+              </div>
+              <div class="badge-row" style="justify-content: flex-end;">
+                ${!a.completed && a.submission_status === 'needs_parent'
+                  ? `<button type="button" class="btn btn-filled btn-sm" ${actionAttrs('confirmSub', a.id)}>确认已提交</button>`
+                  : ''}
+                ${!a.completed && (a.needs_parent_confirm || a.subject === '家校通知')
+                  ? `<button type="button" class="btn btn-tonal btn-sm" ${actionAttrs('confirmUnclear', a)}>${a.subject === '家校通知' ? '标记完成' : '核对并补全'}</button>`
+                  : ''}
+              </div>
+            </article>
+          `),
+          ...activeCustomTodos.map((t) => `
+            <article class="md-card ${t.done_today ? 'is-done' : ''}">
+              <div class="asg-header">
+                <div>
+                  <h3 class="asg-title">${escapeHtml(t.title)}</h3>
+                  <div class="body-sm">自定义任务 · ${escapeHtml(cadenceLabels[t.cadence] || t.cadence)}${t.streak_days > 0 ? ` · 已坚持 ${t.streak_days} 天` : ''}</div>
+                </div>
+                <span class="badge ${t.done_today ? 'badge-primary' : 'badge-neutral'}">${t.done_today ? '已完成' : '未完成'}</span>
+              </div>
+              <div class="badge-row" style="justify-content: flex-end;">
+                <button type="button" class="btn ${t.done_today ? 'btn-outlined' : 'btn-filled'} btn-sm"
+                  ${actionAttrs('toggleCustomTaskDone', t.id, !t.done_today)}>
+                  ${t.done_today ? '取消完成' : '标记完成'}
+                </button>
+              </div>
+            </article>
+          `),
+        ];
+        const todoTotal = noticeTodos.length + activeCustomTodos.length;
+        const todoDone = noticeTodos.filter(a => a.completed).length + activeCustomTodos.filter(t => t.done_today).length;
+        const todoProg = document.getElementById('today-todo-progress');
+        if (todoProg) todoProg.textContent = `${todoDone}/${todoTotal} 已完成`;
+        const actionList = document.getElementById('action-list');
+        actionList.innerHTML = todoCards.length
+          ? todoCards.join('')
+          : `<div class="md-card md-card-tonal"><p class="body-sm">${isToday ? '今日暂无待办（可在「设置 → 自定义任务」中添加每日任务）。' : `${dateLabel} 暂无待办记录。`}</p></div>`;
+
+        // 3. 复习与预习卡片（听写错词 / 艾宾浩斯复练 + 明日预习）
+        const reviewItems = (data.stages && data.stages.review) || [];
+        const previewItems = (data.stages && data.stages.preview) || [];
+        const reviewProg = document.getElementById('today-review-progress');
+        if (reviewProg) reviewProg.textContent = `${reviewItems.length} 项巩固 · ${previewItems.length} 项预习`;
+        const reviewBox = document.getElementById('today-review-list');
+        if (reviewBox) {
+          reviewBox.innerHTML = reviewItems.length
+            ? reviewItems.map(r => `
+                <article class="md-card md-card-tonal">
+                  <div class="asg-header">
+                    <div>
+                      <h3 class="asg-title">巩固复习 · ${escapeHtml(r.topic_id || r.problem_id || '错题回顾')}</h3>
+                      <div class="asg-meta">${escapeHtml(r.method_note || '已加入到期巩固清单，可在桌宠语音复练。')}</div>
+                    </div>
+                    <span class="badge badge-neutral">${r.status === 'pending_verify' ? '待验证' : '待巩固'}</span>
+                  </div>
+                </article>`).join('')
+            : `<div class="md-card md-card-tonal"><p class="body-sm">${isToday ? '今日暂无到期巩固项（听写自查错词将自动进入次日巩固）。' : `${dateLabel} 无到期巩固项。`}</p></div>`;
+        }
+        const previewBox = document.getElementById('today-preview-list');
+        if (previewBox) {
+          previewBox.innerHTML = previewItems.length
+            ? previewItems.map(p => `
+                <article class="md-card ${p.completed ? 'is-done' : ''}">
+                  <div class="asg-header">
+                    <div>
+                      <h3 class="asg-title">${escapeHtml(p.subject || '预习')}</h3>
+                      <div class="asg-meta">${escapeHtml(p.content || '')}</div>
+                    </div>
+                    <span class="badge ${p.completed ? 'badge-primary' : 'badge-neutral'}">${p.completed ? '已完成' : '待预习'}</span>
+                  </div>
+                </article>`).join('')
+            : `<div class="md-card md-card-tonal"><p class="body-sm">${isToday ? '今日暂无预习任务。' : `${dateLabel} 无预习任务。`}</p></div>`;
+        }
+        const manualDisc = document.getElementById('manual-assignment-disclosure');
+        if (manualDisc) manualDisc.hidden = !isToday;
+
+        // 4. 教师反馈卡片（已完成/已确认 vs 未完成/待确认）
+        const perfItems = data.class_performances || [];
+        const perfDone = perfItems.filter(p => p.verified).length;
+        const fbProg = document.getElementById('today-feedback-progress');
+        if (fbProg) fbProg.textContent = perfItems.length ? `${perfDone}/${perfItems.length} 已完成` : '0 条';
+        const perfBox = document.getElementById('today-class-perf-list');
+        if (perfBox) {
+          perfBox.innerHTML = perfItems.length
+            ? perfItems.map(p => `
+                <article class="md-card ${p.verified ? 'is-done' : ''}">
+                  <div class="asg-header">
+                    <div>
+                      <h3 class="asg-title">${escapeHtml(p.title || (p.category === 'teacher_praise' ? '老师表扬' : '课堂反馈'))}</h3>
+                      <div class="asg-meta">${escapeHtml(p.content)}</div>
+                    </div>
+                    <span class="badge ${p.verified ? 'badge-primary' : 'badge-neutral'}">${p.verified ? '已完成' : '未完成'}</span>
+                  </div>
+                  <div class="badge-row" style="justify-content: space-between; align-items: center;">
+                    <span class="badge ${p.category === 'teacher_praise' ? 'badge-primary' : 'badge-neutral'}">${p.category === 'teacher_praise' ? '老师表扬' : '课堂反馈'}</span>
+                    ${p.verified
+                      ? '<span class="body-sm">已确认记入成长</span>'
+                      : `<button type="button" class="btn btn-filled btn-sm" ${actionAttrs('verifyClassPerformance', p.id)}>标记完成</button>`}
+                  </div>
+                </article>`).join('')
+            : `<div class="md-card md-card-tonal"><p class="body-sm">${isToday ? '今日暂无教师反馈。' : `${dateLabel} 暂无教师反馈记录。`}</p></div>`;
+        }
       } catch (err) {
+        if (err instanceof StaleContext) return;
         document.getElementById('sync-text').textContent = `加载失败：${err.message}`;
       }
     }
 
     async function toggleAssignmentCompleted(assignmentId, nextCompleted) {
       try {
-        await api(`/v1/guardian/students/${currentStudent}/assignments/${assignmentId}/complete`, {
+        const result = await api(`/v1/guardian/students/${currentStudent}/assignments/${assignmentId}/complete`, {
           method: 'PATCH',
           body: JSON.stringify({ completed: nextCompleted }),
         });
-        showSnackbar(nextCompleted ? '已标记为完成，成长日历已同步更新' : '已取消完成状态');
+        showSnackbar(nextCompleted ? (result.pet_coins_gained ? `已完成，获得 ${result.pet_coins_gained} 枚宠粮币` : '已完成，本次未新增宠粮币') : '已取消完成状态');
         await loadToday();
         await loadGrowthAnalytics();
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`操作失败：${err.message}`);
       }
     }
 
-    async function deleteAssignment(assignmentId) {
-      try {
-        await api(`/v1/guardian/students/${currentStudent}/assignments/${assignmentId}`, { method: 'DELETE' });
-        showSnackbar('已删除该条作业');
-        loadToday();
-      } catch (err) {
-        showSnackbar(`删除失败：${err.message}`);
-      }
+    function deleteAssignment(assignmentId) {
+      openConfirmDialog({
+        title: '确认删除该条作业？',
+        desc: '删除后将从今日作业清单中移除，并同步更新成长统计。',
+        confirmText: '确认删除',
+        onConfirm: async () => {
+          try {
+            await api(`/v1/guardian/students/${currentStudent}/assignments/${assignmentId}`, { method: 'DELETE' });
+            showSnackbar('已删除该条作业');
+            await loadToday();
+            await loadGrowthAnalytics();
+          } catch (err) {
+            if (err instanceof StaleContext) return;
+            showSnackbar(`删除失败：${err.message}`);
+          }
+        },
+      });
     }
 
-    async function syncActiveStudentToDevice() {
-      const idx = Math.max(0, studentList.findIndex(s => s.student_id === currentStudent));
-      try {
-        const res = await fetch(`/v1/devices/active-student?hardware_uid=mosaico-yami-s31&slot=${idx}`, { method: 'POST' });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const d = await res.json();
-        const menu = document.getElementById('student-menu');
-        if (menu && menu.hidePopover) menu.hidePopover();
-        showSnackbar(`已将 Mosaico 切换到「${d.student_name}」`);
-      } catch (err) {
-        showSnackbar(`同步失败：${err.message}`);
-      }
+    async function syncActiveStudentToDevice(id, hardwareUid) {
+      const name = STUDENTS[currentStudent].name;
+      const version = contextVersion;
+      await api(`/v1/auth/devices/${encodeURIComponent(id)}/active-student`, {
+        method: 'POST', body: JSON.stringify({student_id: currentStudent}),
+      });
+      await refreshAuthStatus();
+      if (version === contextVersion) showSnackbar(`已将设备 ${hardwareUid} 切换到「${name}」`);
     }
 
     let currentCustomTaskFilter = 'all';
@@ -2856,25 +3256,26 @@
             <div class="setting-info" style="display: grid; gap: 4px;">
               <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                 <button type="button" class="btn ${t.done_today ? 'btn-filled' : 'btn-outlined'} btn-sm"
-                  onclick="toggleCustomTaskDone('${escapeHtml(t.id)}', ${!t.done_today})">
-                  ${t.done_today ? '今日已完成' : '打卡完成'}
+                  ${t.status !== 'active' || !t.scheduled_today ? 'disabled' : ''} ${actionAttrs('toggleCustomTaskDone', t.id, !t.done_today)}>
+                  ${t.done_today ? '今日已完成' : t.scheduled_today ? '打卡完成' : '今日无需打卡'}
                 </button>
                 <strong style="font-size: 0.9375rem; ${t.status === 'paused' ? 'opacity:0.55;text-decoration:line-through;' : ''}">${escapeHtml(t.title)}</strong>
-                <span class="badge badge-neutral">${cadenceLabels[t.cadence] || t.cadence}</span>
-                <span class="badge ${t.status === 'active' ? 'badge-primary' : 'badge-neutral'}">${t.status === 'active' ? '进行中' : '已暂停'}</span>
+                <span class="badge badge-neutral">${escapeHtml(cadenceLabels[t.cadence] || t.cadence)}</span>
+                <span class="badge ${t.status === 'active' ? 'badge-primary' : 'badge-neutral'}">${({active: '进行中', paused: '已暂停', expired: '已结束', archived: '已归档'}[t.status] || t.status)}</span>
                 ${t.streak_days > 0 ? `<span class="badge badge-primary">已坚持 ${t.streak_days} 天</span>` : ''}
               </div>
             </div>
             <div class="badge-row">
-              <button type="button" class="btn btn-text btn-sm" onclick="toggleCustomTaskStatus('${escapeHtml(t.id)}', '${t.status === 'active' ? 'paused' : 'active'}')">
+              <button type="button" class="btn btn-text btn-sm" ${['active', 'paused'].includes(t.status) ? '' : 'hidden'} ${actionAttrs('toggleCustomTaskStatus', t.id, t.status === 'active' ? 'paused' : 'active')}>
                 ${t.status === 'active' ? '暂停' : '恢复'}
               </button>
-              <button type="button" class="btn btn-text btn-sm" onclick="editCustomTaskTitle('${escapeHtml(t.id)}', '${escapeHtml(t.title)}')">编辑</button>
-              <button type="button" class="btn btn-text btn-sm" style="color: var(--md-sys-color-error);" onclick="deleteCustomTaskItem('${escapeHtml(t.id)}', '${escapeHtml(t.title)}')">删除</button>
+              <button type="button" class="btn btn-text btn-sm" ${actionAttrs('editCustomTaskTitle', t.id, t.title)}>编辑</button>
+              <button type="button" class="btn btn-text btn-sm" style="color: var(--md-sys-color-error);" ${actionAttrs('deleteCustomTaskItem', t.id, t.title)}>删除</button>
             </div>
           </div>
         `).join('');
       } catch (err) {
+        if (err instanceof StaleContext) return;
         box.innerHTML = `<div class="body-sm">自定义任务加载失败（${escapeHtml(err.message)}），请确认后端服务已重启。</div>`;
       }
     }
@@ -2894,6 +3295,7 @@
         showSnackbar('已新增自定义任务');
         loadCustomTasks();
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`新增失败：${err.message}`);
       }
     }
@@ -2905,8 +3307,9 @@
           body: JSON.stringify({ done_today: nextDone }),
         });
         showSnackbar(nextDone ? '已打卡完成' : '已取消今日打卡');
-        loadCustomTasks();
+        await Promise.all([loadCustomTasks(), loadToday()]);
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`操作失败：${err.message}`);
       }
     }
@@ -2920,6 +3323,7 @@
         showSnackbar(nextStatus === 'paused' ? '任务已暂停' : '任务已恢复');
         loadCustomTasks();
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`操作失败：${err.message}`);
       }
     }
@@ -2935,6 +3339,7 @@
         showSnackbar('任务已更新');
         loadCustomTasks();
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`更新失败：${err.message}`);
       }
     }
@@ -2958,10 +3363,49 @@
       loadToday();
     }
 
-    async function confirmUnclear(assignmentId) {
-      await api(`/v1/guardian/students/${currentStudent}/assignments/${assignmentId}/confirm-unclear`, { method: 'POST' });
-      showSnackbar('已核对作业说明');
-      loadToday();
+    async function confirmUnclear(assignment) {
+      const dlg = document.getElementById('assignment-edit');
+      const form = dlg.querySelector('form');
+      form.reset();
+      const notice = assignment.subject === '家校通知';
+      dlg.querySelector('h2').textContent = notice ? '办结家校通知' : '核对作业内容';
+      document.getElementById('assignment-original').textContent = [assignment.content, assignment.unclear_reason].filter(Boolean).join(' · ');
+      document.getElementById('assignment-fields').hidden = notice;
+      form.elements.page_ref.value = assignment.page_ref || '';
+      form.elements.item_range.value = assignment.item_range || '';
+      form.elements.submission_mode.value = assignment.submission_mode || 'unknown';
+      form.elements.due_at.value = assignment.due_at ? formatLocalDateTime(assignment.due_at).replace(' ', 'T') : '';
+      const version = contextVersion;
+      form.onsubmit = event => {
+        event.preventDefault();
+        if (version !== contextVersion) return;
+        const changes = {};
+        if (!notice) {
+          for (const key of ['page_ref', 'item_range', 'due_at', 'submission_mode']) {
+            const val = form.elements[key].value.trim();
+            if (val) changes[key] = val;
+          }
+        }
+        runAction((async () => {
+          await api(`/v1/guardian/students/${currentStudent}/assignments/${encodeURIComponent(assignment.id)}/confirm-unclear`, {
+            method: 'POST', body: JSON.stringify(changes),
+          });
+          dlg.close();
+          showSnackbar(notice ? '通知已办结' : '作业说明已更新');
+          await loadToday();
+        })());
+      };
+      dlg.showModal();
+    }
+
+    async function viewAssignmentPhoto(id) {
+      const blob = await api(`/v1/guardian/students/${currentStudent}/assignments/${encodeURIComponent(id)}/photo`, { binary: true });
+      const url = URL.createObjectURL(blob);
+      const photo = document.getElementById('assignment-photo');
+      const dlg = document.getElementById('photo-dialog');
+      photo.src = url;
+      dlg.addEventListener('close', () => { photo.removeAttribute('src'); URL.revokeObjectURL(url); }, {once: true});
+      dlg.showModal();
     }
 
     function fillDictationExample(text) {
@@ -2987,27 +3431,111 @@
         card.style.display = 'grid';
         const badge = document.getElementById('dict-result-badge');
         badge.className = res.found ? 'badge badge-primary' : 'badge badge-warn';
-        badge.textContent = res.found ? '已匹配教材并启动语音听写' : '教材库未收录该课时';
+        badge.textContent = res.found ? '听写已准备' : '未找到该课时';
         document.getElementById('dict-result-count').textContent = res.found ? `共 ${res.word_count} 个词` : '需补充词表';
         document.getElementById('dict-result-title').textContent = res.title || utterance;
-        document.getElementById('dict-result-spoken').textContent = res.spoken_text;
-        showSnackbar(res.found ? '听写已下发至芽米桌宠' : '未找到该课时，请在下方手动补充');
+        document.getElementById('dict-result-spoken').textContent = res.found ? '请在设备上开始听写，点击刷新可查看接收与播报进度。' : res.spoken_text;
+        if (res.found) {
+          await loadDictations();
+        } else {
+          const input = document.getElementById('dict-utterance');
+          input.value = utterance + '\n';
+          input.focus();
+          input.setSelectionRange(input.value.length, input.value.length);
+          document.getElementById('dict-result-spoken').textContent = '在上方指令下一行补入词语（每行一个），再点击「创建听写」。';
+        }
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`启动失败：${err.message}`);
       }
     }
 
-    function filterGrowth(cat) {
-      currentGrowthCategory = cat;
-      document.querySelectorAll('#tab-growth .chip').forEach((c) => {
-        c.setAttribute('aria-pressed', c.dataset.cat === cat ? 'true' : 'false');
-      });
-      loadGrowth();
+    async function loadDictations() {
+      const sessions = await api(`/v1/guardian/students/${currentStudent}/dictations`);
+      const box = document.getElementById('dict-sessions');
+      box.innerHTML = sessions.map(s => {
+        const status = s.status === 'in_progress'
+          ? (s.received_at ? '播报中' : s.delivered_at ? '设备已接收，等待开始' : s.device_online ? '等待设备接收' : '等待设备重新上线接收')
+          : ({self_check: '待自查', completed: '已完成', replaced: '已被新听写替换'}[s.status] || s.status);
+        return `<div class="md-card md-card-tonal">
+          <div class="badge-row"><strong>${escapeHtml(s.title)}</strong><span class="badge badge-neutral">${escapeHtml(status)}</span></div>
+          <span class="body-sm">${s.received_at && s.status === 'in_progress' ? `第 ${s.current_index + 1} / ${s.word_count} 个词` : `共 ${s.word_count} 个词`}</span>
+          ${s.status === 'self_check' ? `<fieldset><legend>勾选错词，跳过的词会自动加入次日巩固</legend>
+            ${s.words.map(w => `<label><input type="checkbox" value="${escapeHtml(w.word)}" ${w.skipped ? 'checked disabled' : ''}> ${escapeHtml(w.word)}</label>`).join(' ')}
+            <button type="button" class="btn btn-tonal btn-sm" data-dict-session="${escapeHtml(s.session_id)}">提交自查</button></fieldset>` : ''}
+        </div>`;
+      }).join('') || '<p class="body-sm">还没有听写记录。</p>';
     }
 
-    async function loadGrowth() {
-      // Consolidated into loadGrowthAnalytics() (Teacher Praise Board + Textbook Mastery + Habit Auto-Stats)
-      await loadGrowthAnalytics();
+    document.addEventListener('click', event => {
+      const button = event.target.closest('button[data-dict-session]');
+      if (button) runAction(submitSelfCheck(button));
+    });
+
+    async function submitSelfCheck(button) {
+      const missed_words = Array.from(button.closest('fieldset').querySelectorAll('input:checked'), input => input.value);
+      button.disabled = true;
+      try {
+        const result = await api(`/v1/guardian/dictation/${encodeURIComponent(button.dataset.dictSession)}/self-check`, {
+          method: 'POST', body: JSON.stringify({missed_words}),
+        });
+        showSnackbar(`自查完成，${result.queued_review_words.length} 个词已加入次日巩固`);
+        await loadDictations();
+      } finally { button.disabled = false; }
+    }
+
+    const growthLabels = {habit: '习惯', knowledge: '知识', teacher_praise: '教师表扬', class_performance: '课堂表现'};
+
+    function filterGrowth(cat) {
+      currentGrowthCategory = cat;
+      document.querySelectorAll('#tab-growth [data-cat]').forEach((c) => {
+        c.setAttribute('aria-pressed', c.dataset.cat === cat ? 'true' : 'false');
+      });
+      document.getElementById('growth-evidence-category').value = cat;
+      runAction(loadGrowth());
+      document.getElementById('growth-evidence').scrollIntoView({block: 'nearest'});
+    }
+
+    function growthQuery() {
+      const params = new URLSearchParams();
+      const category = document.getElementById('growth-evidence-category').value;
+      const start = document.getElementById('growth-start').value;
+      const end = document.getElementById('growth-end').value;
+      if (start && end && end < start) throw new Error('结束日期须在开始日期之后');
+      if (category) params.set('category', category);
+      if (start) params.set('start', start);
+      if (end) params.set('end', end);
+      return `/v1/guardian/students/${currentStudent}/growth?${params}`;
+    }
+
+    async function loadGrowth(exportFile = false) {
+      const rows = await api(growthQuery());
+      const box = document.getElementById('growth-evidence-list');
+      box.innerHTML = rows.map(r => `<article class="md-card md-card-tonal">
+        <h4>${escapeHtml(r.title)}</h4><p class="body-sm">${escapeHtml(growthLabels[r.category] || r.category)} · ${escapeHtml(formatLocalDateTime(r.created_at))} · ${r.verified ? '已确认' : '待确认'}</p>
+        <p>${escapeHtml(r.content)}</p><p class="body-sm">证据 · ${escapeHtml(r.evidence)}</p>
+        ${r.parent_note ? `<p class="body-sm">家长备注 · ${escapeHtml(r.parent_note)}</p>` : ''}
+        <div class="badge-row"><button class="btn btn-tonal btn-sm" ${actionAttrs('correctGrowth', r.id, r.content, false)}>更正内容</button>
+        <button class="btn btn-tonal btn-sm" ${actionAttrs('correctGrowth', r.id, r.parent_note || '', true)}>编辑备注</button>
+        <button class="btn btn-text btn-sm" ${actionAttrs('confirmDeleteGrowth', r.id, r.title)}>删除</button></div></article>`).join('') || '<p class="body-sm">当前范围没有成长记录。</p>';
+      if (exportFile) {
+        const url = URL.createObjectURL(new Blob([JSON.stringify(rows, null, 2)], {type: 'application/json'}));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `${STUDENTS[currentStudent].name}-成长记录.json`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 3000);
+      }
+    }
+
+    async function correctGrowth(id, old, isNote) {
+      const value = window.prompt(isNote ? '家长备注' : '更正记录内容', old);
+      if (value === null || value === old) return;
+      if (!isNote && !value.trim()) return showSnackbar('请填写记录内容');
+      await api(`/v1/guardian/students/${currentStudent}/growth/${encodeURIComponent(id)}`, {
+        method: 'PATCH', body: JSON.stringify(isNote ? {parent_note: value} : {content: value}),
+      });
+      await Promise.all([loadGrowth(), loadGrowthAnalytics()]);
     }
 
     async function saveGrowthNote(growthId) {
@@ -3017,28 +3545,29 @@
         body: JSON.stringify({ parent_note: note }),
       });
       showSnackbar('家长备注已保存');
-      loadGrowth();
+      await Promise.all([loadGrowth(), loadGrowthAnalytics()]);
+    }
+
+    function familyDateParts(date) {
+      const values = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+        timeZone: familyTimeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+      }).formatToParts(date).map(p => [p.type, p.value]));
+      return {date: `${values.year}-${values.month}-${values.day}`, time: `${values.hour}:${values.minute}`};
     }
 
     function formatLocalDateTime(isoStr) {
       if (!isoStr) return '';
       const norm = /[zZ]|[+-]\d{2}:\d{2}$/.test(String(isoStr)) ? String(isoStr) : `${isoStr}Z`;
       const d = new Date(norm);
-      if (Number.isNaN(d.getTime())) return String(isoStr).slice(0, 16).replace('T', ' ');
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      const hh = String(d.getHours()).padStart(2, '0');
-      const mm = String(d.getMinutes()).padStart(2, '0');
-      return `${y}-${m}-${day} ${hh}:${mm}`;
+      if (Number.isNaN(d.getTime())) return String(isoStr);
+      const parts = familyDateParts(d);
+      return `${parts.date} ${parts.time}`;
     }
 
     function setConvDateOffset(offsetDays) {
-      const d = new Date();
-      d.setDate(d.getDate() + offsetDays);
-      const val = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-      const inp = document.getElementById('conv-date-filter');
-      if (inp) inp.value = val;
+      const today = new Date(familyDateParts(new Date()).date + 'T12:00:00Z');
+      today.setUTCDate(today.getUTCDate() + offsetDays);
+      document.getElementById('conv-date-filter').value = today.toISOString().slice(0,10);
       loadConversations();
     }
 
@@ -3048,14 +3577,18 @@
       loadConversations();
     }
 
-    async function loadConversations() {
+    let conversationOffset = 0;
+
+    async function loadConversations(offset = 0) {
       try {
         const dayVal = (document.getElementById('conv-date-filter')?.value || '').trim();
-        const tzOffset = new Date().getTimezoneOffset();
-        const q = dayVal
-          ? `limit=50&day=${encodeURIComponent(dayVal)}&tz_offset_min=${encodeURIComponent(tzOffset)}`
-          : 'limit=25';
-        const rows = await api(`/v1/guardian/students/${currentStudent}/conversations?${q}`);
+        const q = new URLSearchParams({limit: 26, offset});
+        if (dayVal) q.set('day', dayVal);
+        const page = await api(`/v1/guardian/students/${currentStudent}/conversations?${q}`);
+        conversationOffset = offset;
+        document.getElementById('conv-prev').hidden = offset === 0;
+        document.getElementById('conv-next').hidden = page.length <= 25;
+        const rows = page.slice(0, 25);
         const el = document.getElementById('conversation-list');
         if (!el) return;
         if (!rows.length) {
@@ -3082,6 +3615,7 @@
           </div>
         `).join('');
       } catch (err) {
+        if (err instanceof StaleContext) return;
         const el = document.getElementById('conversation-list');
         if (el) el.innerHTML = `<p class="body-sm">对话记录加载失败：${escapeHtml(err.message)}</p>`;
       }
@@ -3105,79 +3639,124 @@
       const subject = document.getElementById('man-subject').value;
       const submission_mode = document.getElementById('man-sub-mode').value;
       const content = document.getElementById('man-content').value.trim();
-      if (!content) return;
+      if (content.length < 2) return showSnackbar('作业内容至少需要两个字');
       await api(`/v1/guardian/students/${currentStudent}/assignments`, {
         method: 'POST',
         body: JSON.stringify({ subject, submission_mode, content }),
       });
       document.getElementById('man-content').value = '';
       showSnackbar(`已添加「${subject}」作业`);
-      loadToday();
+      await loadToday();
+      await loadGrowthAnalytics();
+    }
+
+    const syncLabels = {unconfigured: '尚未配置班级群', never_synced: '班级群尚未同步', ok: '同步成功', no_new: '没有新消息', partial: '部分消息同步失败', failed: '同步失败'};
+
+    function addGroupRow(group = {}) {
+      const row = document.createElement('div');
+      row.className = 'md-card md-card-tonal';
+      const ruleLines = Object.entries(group.student_rules || {})
+        .map(([sid, kws]) => `${STUDENTS[sid]?.name || sid}：${(kws || []).join(', ')}`)
+        .join('\n');
+      row.innerHTML = `<label>默认孩子<select required class="md-input" name="student_id">
+        <option value="">请选择</option>${Object.entries(STUDENTS).map(([id, student]) =>
+          `<option value="${escapeHtml(id)}">${escapeHtml(student.name)}</option>`).join('')}</select></label>
+        <label>会话 ID（OpenConversationId）<input required maxlength="128" name="conversation_id" class="md-input" placeholder="如：cidxxxxxxxx" value="${escapeHtml(group.conversation_id)}"></label>
+        <label>多娃分流规则（可选，每行“孩子名：班级ID, 姓名关键词”）<textarea name="student_rules" class="md-input" rows="2" placeholder="元宝：866203210, 赵梓阳&#10;然然：赵熠然">${escapeHtml(ruleLines)}</textarea></label>
+        <button class="btn btn-text btn-sm" type="button">移除此会话</button>`;
+      row.querySelector('select').value = group.student_id ?? currentStudent;
+      row.querySelector('button').addEventListener('click', () => row.remove());
+      document.getElementById('set-dt-groups').appendChild(row);
+    }
+
+    function alertLabel(status) {
+      return {sent: '投递成功', deferred_quiet: '静默时段，等待投递', pending: '等待投递', invalid_webhook: 'Webhook 地址无效', no_webhook: '尚未配置 Webhook', sending: '正在投递'}[status] ||
+        (String(status).startsWith('failed') ? '投递失败（' + status + '）' : status);
     }
 
     async function loadWebhookSettings() {
+      const fields = document.getElementById('dt-fields');
+      fields.disabled = true;
       try {
         const d = await api('/v1/guardian/family/webhook');
-        const input = document.getElementById('set-webhook');
-        const appIdEl = document.getElementById('set-dt-appid');
-        const secretEl = document.getElementById('set-dt-secret');
-        const groupEl = document.getElementById('set-dt-group');
-        if (input) input.value = d.dingtalk_webhook_url || '';
-        if (appIdEl) appIdEl.value = d.dingtalk_app_id || '';
-        if (groupEl) groupEl.value = d.dingtalk_class_group_id || '';
-        if (secretEl) {
-          secretEl.value = '';
-          secretEl.placeholder = d.dingtalk_app_secret_configured
-            ? '已配置 AppSecret（如需更新请重新输入）'
-            : '输入 AppSecret';
+        document.getElementById('set-webhook').value = d.dingtalk_webhook_url || '';
+        document.getElementById('set-dt-appid').value = d.dingtalk_app_id || '';
+        document.getElementById('quiet-start').value = d.quiet_start;
+        document.getElementById('quiet-end').value = d.quiet_end;
+        const secret = document.getElementById('set-dt-secret');
+        secret.value = '';
+        secret.placeholder = d.dingtalk_app_secret_configured ? '已配置，留空保留当前密钥' : '输入 AppSecret';
+        document.getElementById('set-dt-groups').replaceChildren();
+        for (const group of d.class_groups || []) addGroupRow(group);
+        if (!d.class_groups?.length && d.dingtalk_class_group_id) {
+          const ids = Object.keys(STUDENTS);
+          for (const conversation_id of d.dingtalk_class_group_id.split(/[,，]/).map(id => id.trim()).filter(Boolean)) {
+            addGroupRow({conversation_id, student_id: ids.length === 1 ? ids[0] : ''});
+          }
         }
-        const list = document.getElementById('webhook-alerts-list');
-        if (list) {
-          list.innerHTML = (d.recent_alerts || []).slice(0, 4).map((a) => `
-            <div class="body-sm">• [${escapeHtml(a.status)}] ${escapeHtml(a.summary)}</div>
-          `).join('');
-        }
-      } catch (_) {}
+        document.getElementById('dt-sync-sources').innerHTML = (d.sync_sources || []).map(source =>
+          `<p>${escapeHtml(STUDENTS[source.student_id]?.name)} · ${escapeHtml(source.conversation_id)} · ${escapeHtml(syncLabels[source.status] || source.status)}<br>
+          上次接收：${escapeHtml(formatLocalDateTime(source.last_received_at) || '暂无')} · 上次成功：${escapeHtml(formatLocalDateTime(source.last_success_at) || '暂无')}</p>`
+        ).join('');
+        document.getElementById('webhook-alerts-list').innerHTML = (d.recent_alerts || []).map(a =>
+          `<div class="body-sm">${escapeHtml(alertLabel(a.status))} · ${escapeHtml(a.summary)}</div>`
+        ).join('');
+        fields.disabled = false;
+      } catch (err) {
+        if (!(err instanceof StaleContext)) showSnackbar(`配置读取失败，请重新读取：${err.message}`);
+      }
     }
 
     async function saveFamilyWebhook(event) {
       event.preventDefault();
-      const url = (document.getElementById('set-webhook')?.value || '').trim();
-      const appId = (document.getElementById('set-dt-appid')?.value || '').trim();
-      const appSecret = (document.getElementById('set-dt-secret')?.value || '').trim();
-      const classGroupId = (document.getElementById('set-dt-group')?.value || '').trim();
-      const payload = {
-        dingtalk_webhook_url: url,
-        dingtalk_app_id: appId,
-        dingtalk_class_group_id: classGroupId,
-      };
-      if (appSecret) {
-        payload.dingtalk_app_secret = appSecret;
-      }
-      await api('/v1/guardian/family/webhook', {
-        method: 'PATCH',
-        body: JSON.stringify(payload),
+      const nameToId = Object.fromEntries(Object.entries(STUDENTS).map(([id, s]) => [s.name, id]));
+      const class_groups = Array.from(document.getElementById('set-dt-groups').children, row => {
+        const student_rules = Object.create(null);
+        for (const line of row.querySelector('textarea').value.split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          const pair = line.match(/^([^:：]+)[:：](.+)$/);
+          if (!pair) throw new Error('多娃分流规则请每行填写“孩子名：班级ID, 姓名关键词”');
+          const key = pair[1].trim();
+          const sid = STUDENTS[key] ? key : nameToId[key];
+          if (!sid) throw new Error(`未找到孩子「${key}」`);
+          const kws = pair[2].split(/[,，]/).map(s => s.trim()).filter(Boolean);
+          if (kws.length) student_rules[sid] = kws;
+        }
+        return {
+          student_id: row.querySelector('select').value,
+          conversation_id: row.querySelector('input').value.trim(),
+          teachers: {},
+          student_rules,
+        };
       });
-      showSnackbar('钉钉集成配置已保存');
-      loadWebhookSettings();
+      const payload = {
+        class_groups, quiet_start: document.getElementById('quiet-start').value, quiet_end: document.getElementById('quiet-end').value,
+        dingtalk_webhook_url: document.getElementById('set-webhook').value.trim(),
+        dingtalk_app_id: document.getElementById('set-dt-appid').value.trim(),
+      };
+      const secret = document.getElementById('set-dt-secret').value.trim();
+      if (secret) payload.dingtalk_app_secret = secret;
+      await api('/v1/guardian/family/webhook', {method: 'PATCH', body: JSON.stringify(payload)});
+      showSnackbar('钉钉配置已保存');
+      await Promise.all([loadWebhookSettings(), loadToday()]);
     }
 
     async function triggerDwsSync() {
-      showSnackbar('正在通过钉钉 CLI 拉取最新学校通知与作业…');
+      const status = document.getElementById('dt-sync-result');
+      status.textContent = '正在同步班级群…';
       try {
-        const res = await api('/v1/guardian/family/dingtalk/dws-sync', { method: 'POST' });
-        showSnackbar(`同步完成：处理 ${res.synced_count || 0} 条新消息`);
-        loadToday();
-        loadGrowthAnalytics();
+        const res = await api('/v1/guardian/family/dingtalk/dws-sync', {method: 'POST'});
+        status.textContent = [syncLabels[res.status] || res.status, `已导入 ${res.synced_count || 0} 条消息`, ...(res.errors || [])].join(' · ');
+        await Promise.all([loadToday(), loadGrowthAnalytics(), loadWebhookSettings()]);
       } catch (err) {
-        showSnackbar(`同步失败：${err.message}`);
+        if (!(err instanceof StaleContext)) status.textContent = `同步失败：${err.message}`;
       }
     }
 
     async function testFamilyWebhook() {
-      const res = await api('/v1/guardian/family/webhook/test', { method: 'POST' });
-      showSnackbar(`测试提醒已触发（状态：${res.status}）`);
-      loadWebhookSettings();
+      const res = await api('/v1/guardian/family/webhook/test', {method: 'POST'});
+      showSnackbar(`测试提醒：${alertLabel(res.status)}`);
+      await loadWebhookSettings();
     }
 
     function confirmDeleteGrowth(id, title) {
@@ -3188,7 +3767,7 @@
         onConfirm: async () => {
           await api(`/v1/guardian/students/${currentStudent}/growth/${id}`, { method: 'DELETE' });
           showSnackbar('已删除成长记录');
-          loadGrowth();
+          await Promise.all([loadGrowth(), loadGrowthAnalytics(), loadToday()]);
         },
       });
     }
@@ -3224,39 +3803,13 @@
       if (vpEl) vpEl.checked = Boolean(info.voiceprint_consent);
       if (camEl) camEl.checked = Boolean(info.camera_consent);
       await loadCatalogForGrade(info.grade || 4, info.subject_textbooks);
-      await loadGuardianPet();
-
-      document.querySelectorAll('#student-menu [role="menuitemradio"]').forEach((item) => {
-        const sid = item.dataset.stu;
-        const s = STUDENTS[sid];
-        if (s) {
-          const mathVer = (s.subject_textbooks && s.subject_textbooks.math) || s.textbook || '人教版';
-          const spans = item.querySelectorAll('span');
-          if (spans[0]) spans[0].textContent = s.name.slice(-1);
-          if (spans[1]) spans[1].textContent = s.name;
-          if (spans[2]) spans[2].textContent = `${GRADE_LABELS[s.grade] || (s.grade + '年级')} · ${mathVer}`;
-        }
-        item.setAttribute('aria-checked', sid === currentStudent ? 'true' : 'false');
-      });
+      renderRoster();
     }
 
     async function loadStudents() {
-      try {
-        const rows = await api('/v1/guardian/students');
-        rows.forEach((s) => {
-          STUDENTS[s.student_id] = {
-            name: s.name,
-            avatar: s.name.slice(-1),
-            grade: s.grade,
-            meta: GRADE_LABELS[s.grade] || `${s.grade}年级`,
-            textbook: s.textbook_version,
-            subject_textbooks: s.subject_textbooks || {},
-            voiceprint_consent: s.voiceprint_consent,
-            camera_consent: s.camera_consent,
-          };
-        });
-        await renderStudentProfileForm();
-      } catch (_) {}
+      const rows = await api('/v1/guardian/students');
+      for (const id of Object.keys(STUDENTS)) delete STUDENTS[id];
+      for (const s of rows) STUDENTS[s.student_id] = s;
     }
 
     const BREED_ATLAS_IMG = {
@@ -3285,6 +3838,7 @@
       tick: 0,
     };
     setInterval(() => {
+      if (document.hidden || currentTab !== 'settings' || window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return;
       const wrap = document.getElementById('pp-sprite-wrap');
       const actor = document.getElementById('pp-sprite-actor');
       if (!wrap || !actor) return;
@@ -3410,7 +3964,7 @@
         ];
         foodBar.innerHTML = foods.map((f, idx) => `
           <button type="button" class="pp-food-slot ${idx === activeFoodSlot ? 'active' : ''}"
-                  onclick="guardianFeedPet('${escapeHtml(f.key)}', ${idx})">
+                  ${actionAttrs('guardianFeedPet', f.key, idx)}>
             <img src="/guardian/assets/fluent3d/${escapeHtml(f.icon || 'bone')}.png" alt="" />
             <span>${escapeHtml(f.label)} ${f.cost}币</span>
           </button>
@@ -3433,6 +3987,7 @@
       try {
         const d = await api(`/v1/guardian/students/${currentStudent}/pet`);
         const p = d.pet || {};
+        document.getElementById('pet-content').hidden = false;
         const breedEl = document.getElementById('set-pet-breed');
         const nameEl = document.getElementById('set-pet-name');
         const badgeEl = document.getElementById('pet-status-badge');
@@ -3447,7 +4002,10 @@
             <span class="badge badge-neutral">${escapeHtml(p.last_event_text || '')}</span>
           `;
         }
-      } catch (_) {}
+      } catch (err) {
+        if (err instanceof StaleContext) return;
+        document.getElementById('pet-status-badge').textContent = `宠物读取失败：${err.message}`;
+      }
     }
 
     async function guardianFeedPet(foodName, slotIdx) {
@@ -3461,6 +4019,7 @@
         await loadGuardianPet();
         showSnackbar(res.message || `已投喂 ${foodName}`);
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`喂食失败：${err.message}`);
       }
     }
@@ -3472,6 +4031,7 @@
         await loadGuardianPet();
         showSnackbar(res.message || '已陪宠物开心玩耍');
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`互动失败：${err.message}`);
       }
     }
@@ -3483,6 +4043,7 @@
         await loadGuardianPet();
         showSnackbar(res.message || '小窝升级完成');
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`升级失败：${err.message}`);
       }
     }
@@ -3494,6 +4055,7 @@
         await loadGuardianPet();
         showSnackbar(res.message || '已召回宠物');
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`召回失败：${err.message}`);
       }
     }
@@ -3508,6 +4070,7 @@
         await loadGuardianPet();
         showSnackbar(res.message || `已模拟 ${days} 天时间流逝`);
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`模拟失败：${err.message}`);
       }
     }
@@ -3556,12 +4119,27 @@
         await loadGuardianPet();
         showSnackbar(res.message || '已切换伙伴并同步到 Mosaico');
       } catch (err) {
+        if (err instanceof StaleContext) return;
         showSnackbar(`保存宠物失败：${err.message}`);
       }
     }
 
     async function saveStudentProfile(event) {
       event.preventDefault();
+      return runProfileWrite(() => persistStudentProfile());
+    }
+
+    async function runProfileWrite(write) {
+      const key = profileKey(currentStudent);
+      if (profileWrites.has(key)) return showSnackbar('档案正在保存，请稍候');
+      const promise = write();
+      profileWrites.set(key, promise);
+      try { await promise; }
+      finally { profileWrites.delete(key); }
+    }
+
+    async function persistStudentProfile() {
+      const studentId = currentStudent;
       const name = document.getElementById('set-name').value.trim();
       const grade = Number(document.getElementById('set-grade').value);
       const subject_textbooks = {
@@ -3582,11 +4160,12 @@
           name,
           grade,
           subject_textbooks,
-          voiceprint_consent,
-          camera_consent,
+          ...(voiceprint_consent !== STUDENTS[studentId].voiceprint_consent ? {voiceprint_consent} : {}),
+          ...(camera_consent !== STUDENTS[studentId].camera_consent ? {camera_consent} : {}),
         }),
       });
-      STUDENTS[currentStudent] = {
+      STUDENTS[studentId] = {
+        ...STUDENTS[studentId],
         name: res.name,
         avatar: res.name.slice(-1),
         grade: res.grade,
@@ -3606,13 +4185,15 @@
         title: '撤回摄像头授权并清空照片？',
         body: '撤回后，系统将立即物理删除该孩子的所有作业提交留证照片，且桌宠不再调用摄像头模块。',
         okLabel: '撤回并清空',
-        onConfirm: async () => {
+        onConfirm: () => runProfileWrite(async () => {
           const res = await api(`/v1/guardian/students/${currentStudent}/settings`, {
             method: 'PATCH',
             body: JSON.stringify({ camera_consent: false }),
           });
+          STUDENTS[currentStudent].camera_consent = false;
+          document.getElementById('set-camera').checked = false;
           showSnackbar(`已撤回授权，清除 ${res.purged_photos} 张历史照片`);
-        },
+        }),
       });
     }
 
@@ -3629,7 +4210,7 @@
             <span class="badge badge-neutral" style="margin-block-end: 4px;">${escapeHtml(m.kind)}</span>
             <div class="body-sm" style="color: var(--md-sys-color-on-surface);">${escapeHtml(m.summary)}</div>
           </div>
-          <button type="button" class="btn btn-text btn-sm" style="color: var(--md-sys-color-error);" onclick="confirmDeleteMemory('${escapeHtml(m.id)}')">删除</button>
+          <button type="button" class="btn btn-text btn-sm" style="color: var(--md-sys-color-error);" ${actionAttrs('confirmDeleteMemory', m.id)}>删除</button>
         </div>
       `).join('');
     }
@@ -3647,13 +4228,20 @@
       });
     }
 
-    // Initialize on load (do NOT auto-seed demo data so real synced assignments stay clean)
-    (async function init() {
-      await refreshAuthStatus();
-      await loadStudents();
-      await loadToday();
-      await loadGrowthAnalytics();
-    })();
+    const actionHandlers = Object.freeze(Object.assign(Object.create(null), {
+      selectStudent, revokeBoundDevice, syncActiveStudentToDevice, renderCurriculumSubject, filterPraiseSubject,
+      selectCalendarDay, selectTodayViewDate, filterConversationsByDate, verifyClassPerformance, confirmDeleteGrowth, saveGrowthNote,
+      toggleStudentSkill, confirmSub, toggleAssignmentCompleted, deleteAssignment, toggleCustomTaskDone,
+      toggleCustomTaskStatus, editCustomTaskTitle, deleteCustomTaskItem, guardianFeedPet, confirmDeleteMemory,
+      viewAssignmentPhoto, confirmUnclear, correctGrowth,
+    }));
+    window.addEventListener('storage', event => {
+      if (event.key === 'yami_jwt' || event.key === null) {
+        ++authAttempt;
+        restartSession();
+      }
+    });
+    restartSession();
   </script>
 </body>
 </html>
