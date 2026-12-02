@@ -5,12 +5,13 @@ from datetime import datetime, timezone
 from typing import Literal, Optional
 import uuid
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from backend.memory.graphiti_client import GraphitiStore, GraphitiUnavailableError
 from backend.models import (
     Assignment,
+    DailyHomeworkArchive,
     GrowthRecord,
     LearnerMemory,
     LearningEvent,
@@ -304,26 +305,53 @@ def run_retention_cleanup(db: Session, *, now: datetime) -> dict[str, int]:
       and wipes expired submission photo references (> 7d).
     - NEVER auto-expires verified GrowthRecord entries.
     """
-    expired_asg = db.execute(delete(Assignment).where(Assignment.expires_at <= now)).rowcount or 0
-    expired_ev = db.execute(delete(LearningEvent).where(LearningEvent.expires_at <= now)).rowcount or 0
+    from collections import Counter
+    from backend.services.assignments import resolve_assignment_local_date
+    from backend.services.study_calendar import family_zone
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-    photo_rows = list(
-        db.scalars(
-            select(SubmissionEvidence).where(
-                SubmissionEvidence.photo_object_key.is_not(None),
-                SubmissionEvidence.photo_expires_at <= now,
-            )
+    # Removing proof first also covers SQLite databases created without FK cascades.
+    expired_ids = select(Assignment.id).where(Assignment.expires_at <= now)
+    expired_photos = db.execute(
+        update(SubmissionEvidence)
+        .where(SubmissionEvidence.photo_object_key.is_not(None), SubmissionEvidence.photo_expires_at <= now)
+        .values(photo_data=None, photo_object_key=None, photo_expires_at=None)
+    ).rowcount
+    db.execute(delete(SubmissionEvidence).where(SubmissionEvidence.assignment_id.in_(expired_ids)))
+    expired = db.execute(
+        delete(Assignment).where(Assignment.expires_at <= now)
+        .returning(Assignment.family_id, Assignment.student_id, Assignment.published_at,
+                   Assignment.content, Assignment.subject, Assignment.completed)
+        .execution_options(synchronize_session=False)
+    ).all()
+    totals, done = Counter(), Counter()
+    zones = {}
+    for family_id, student_id, published_at, content, subject, completed in expired:
+        if subject == "家校通知":
+            continue
+        if family_id not in zones:
+            zones[family_id] = family_zone(db, family_id)
+        day = resolve_assignment_local_date(published_at, content, zone=zones[family_id])
+        key = (student_id, day.isoformat())
+        totals[key] += 1
+        done[key] += int(bool(completed))
+    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    for (student_id, day), total in totals.items():
+        add = insert(DailyHomeworkArchive).values(
+            student_id=student_id, study_day=day, total=total, completed=done[student_id, day]
         )
-    )
-    for row in photo_rows:
-        row.photo_object_key = None
-        row.photo_expires_at = None
-
+        db.execute(add.on_conflict_do_update(
+            index_elements=["student_id", "study_day"],
+            set_={"total": DailyHomeworkArchive.total + add.excluded.total,
+                  "completed": DailyHomeworkArchive.completed + add.excluded.completed},
+        ))
+    expired_ev = db.execute(delete(LearningEvent).where(LearningEvent.expires_at <= now)).rowcount or 0
     db.commit()
     return {
-        "expired_assignments": expired_asg,
+        "expired_assignments": len(expired),
         "expired_learning_events": expired_ev,
-        "purged_photos": len(photo_rows),
+        "purged_photos": expired_photos,
     }
 
 
@@ -331,7 +359,7 @@ def revoke_camera_consent_and_purge_photos(db: Session, *, family_id: str, stude
     student = db.get(Student, student_id)
     if student is None or student.family_id != family_id:
         raise PermissionError("student_outside_family")
-    student.camera_consent = False
+    db.execute(update(Student).where(Student.id == student_id).values(camera_consent=False))
     rows = list(
         db.scalars(
             select(SubmissionEvidence).where(
@@ -341,6 +369,7 @@ def revoke_camera_consent_and_purge_photos(db: Session, *, family_id: str, stude
         )
     )
     for r in rows:
+        r.photo_data = None
         r.photo_object_key = None
         r.photo_expires_at = None
     db.commit()

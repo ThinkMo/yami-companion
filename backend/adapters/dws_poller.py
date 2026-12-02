@@ -15,26 +15,30 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
 import logging
-import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
 from typing import Any
+import urllib.parse
+import uuid
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.agent.dingtalk_agent import run_dingtalk_agent_turn
+from backend.config import settings
 from backend.db import SessionLocal
-from backend.models import Family, Student
+from backend.models import DingTalkClassGroup, DingTalkImport, DingTalkSyncState, Family, GrowthRecord, Student
+from backend.services.study_calendar import as_utc
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [YAMI_DWS_SYNC] %(levelname)s %(message)s")
 logger = logging.getLogger("yami.dws_poller")
-
-STATE_FILE = Path(__file__).resolve().parents[2] / ".dws_synced_ids.json"
 
 
 def _find_dws_bin() -> str:
@@ -47,122 +51,300 @@ def _find_dws_bin() -> str:
     raise FileNotFoundError("dws binary not found in PATH or ~/.local/bin/dws")
 
 
-def _load_seen_ids() -> set[str]:
-    if not STATE_FILE.exists():
-        return set()
-    try:
-        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        return set(data if isinstance(data, list) else [])
-    except Exception:
-        return set()
+def fetch_dws_messages(
+    conversation_id: str, limit: int = 10, since: datetime | None = None,
+) -> list[dict[str, Any]]:
+    cmd = [_find_dws_bin(), "chat", "+chat-messages", "--group", conversation_id,
+           "--limit", str(limit), "--no-reactions", "--format", "json"]
+    if since is not None:
+        cmd.extend(["--start", as_utc(since).isoformat(), "--order", "asc",
+                    "--page-all", "--page-limit", "50", "--max-items", "2000"])
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+    if proc.returncode:
+        raise RuntimeError(f"DWS 读取失败（退出码 {proc.returncode}）")
+    envelope = json.loads(proc.stdout)
+    payload = envelope.get("data", envelope)
+    if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+        raise ValueError("DWS 消息格式无效")
+    if payload.get("failedCount") or payload.get("partial") or (
+        since is not None and (payload.get("complete") is False or payload.get("hasMore"))
+    ):
+        raise ValueError("DWS 未能完整读取本次消息")
+    return payload["messages"]
 
 
-def _save_seen_ids(seen: set[str]) -> None:
-    # Keep most recent 2000 message IDs
-    trimmed = list(seen)[-2000:]
-    STATE_FILE.write_text(json.dumps(trimmed, ensure_ascii=False), encoding="utf-8")
+def _published_at(message: dict) -> datetime | None:
+    stamp = str(message.get("createTime") or "").strip()
+    if not stamp:
+        return None
+    if stamp.isdigit():
+        value = int(stamp)
+        return datetime.fromtimestamp(value / 1000 if value > 10_000_000_000 else value, timezone.utc)
+    parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone(timedelta(hours=8)))
+    return parsed.astimezone(timezone.utc)
 
 
-def fetch_dws_messages(conversation_id: str, limit: int = 10) -> list[dict[str, Any]]:
-    dws_bin = _find_dws_bin()
-    cmd = [dws_bin, "chat", "+chat-messages", "--conversation-id", conversation_id]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    if proc.returncode != 0:
-        raise RuntimeError(f"dws failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:240]}")
-    out = proc.stdout.strip()
-    j_start = out.find("{")
-    if j_start < 0:
-        return []
-    payload = json.loads(out[j_start:])
-    msgs = payload.get("messages") or []
-    return msgs[:limit]
+_HOMEWORK_CLASS_ID_RE = re.compile(r"/check/[^/\s&]+/[^/\s&]+/(\d+)")
+_ATTENDANCE_KEYWORDS = ("入校通知", "出校通知", "离校通知", "考勤状态")
+
+
+def _extract_homework_class_id(raw_text: str) -> str:
+    if not raw_text:
+        return ""
+    decoded = urllib.parse.unquote(urllib.parse.unquote(raw_text))
+    m = _HOMEWORK_CLASS_ID_RE.search(decoded)
+    return m.group(1) if m else ""
+
+
+def _resolve_target_student_id(
+    group: DingTalkClassGroup,
+    family_student_ids: set[str],
+    raw_text: str,
+    body: str,
+    class_id: str,
+) -> str:
+    rules = group.student_rules or {}
+    if class_id:
+        for sid, keywords in rules.items():
+            if sid in family_student_ids and any(str(kw).strip() == class_id for kw in (keywords or [])):
+                return sid
+    haystack = f"{body}\n{raw_text}"
+    for sid, keywords in rules.items():
+        if sid not in family_student_ids:
+            continue
+        for kw in (keywords or []):
+            token = str(kw).strip()
+            if token and token in haystack:
+                return sid
+    return group.student_id
+
+
+def _is_attendance_notice(sender: str, body: str) -> bool:
+    if sender == "Z里接":
+        return True
+    return any(k in body for k in _ATTENDANCE_KEYWORDS)
+
+
+def _record_attendance_notice(
+    db: Session,
+    *,
+    family_id: str,
+    student: Student,
+    conversation_id: str,
+    message_id: str,
+    body: str,
+    stamp: datetime | None,
+) -> str:
+    cleaned = re.sub(r"\[图片消息\]\([^)]*\)", "", body).strip()
+    cleaned = re.sub(r"\n{2,}", " · ", cleaned).replace("\n", " · ").strip(" ·")
+    title = (cleaned.split(" · ")[0] or "校园考勤通知")[:64]
+    evidence = f"dingtalk:{conversation_id}:{message_id}"
+    exists = db.scalar(
+        select(GrowthRecord).where(
+            GrowthRecord.family_id == family_id,
+            GrowthRecord.student_id == student.id,
+            GrowthRecord.evidence == evidence,
+        )
+    )
+    if exists is None:
+        db.add(
+            GrowthRecord(
+                id=f"att_{uuid.uuid4().hex[:10]}",
+                family_id=family_id,
+                student_id=student.id,
+                category="attendance",
+                title=title,
+                content=cleaned[:400],
+                evidence=evidence,
+                source_kind="dingtalk_attendance",
+                verified=True,
+                created_at=stamp or datetime.now(timezone.utc),
+            )
+        )
+    return f"已记录考勤：{title}"
+
+
+def _stage_messages(
+    db: Session,
+    family_id: str,
+    family_student_ids: set[str],
+    group: DingTalkClassGroup,
+    messages: list[dict],
+):
+    for message in messages:
+        if message.get("conversationId") not in (None, "", group.conversation_id):
+            raise ValueError("读取结果与班群不匹配")
+        sender = message.get("sender") or ""
+        sender_id = message.get("senderId") or ""
+        if group.teachers and sender_id not in group.teachers and not (settings.demo_mode and sender in group.teachers):
+            continue
+        raw_text = str(message.get("text") or "")
+        class_id = _extract_homework_class_id(raw_text)
+        body = raw_text.split("url: dingtalk://")[0].strip()
+        if not body:
+            continue
+        mid = str(message.get("messageId") or "").strip()
+        if not mid:
+            raise ValueError("消息缺少 ID")
+        target_student_id = _resolve_target_student_id(group, family_student_ids, raw_text, body, class_id)
+        already_imported = db.scalar(
+            select(DingTalkImport.message_id).where(
+                DingTalkImport.family_id == family_id,
+                DingTalkImport.conversation_id == group.conversation_id,
+                DingTalkImport.message_id == mid,
+            )
+        )
+        if already_imported is not None:
+            continue
+        key = dict(family_id=family_id, student_id=target_student_id, conversation_id=group.conversation_id, message_id=mid)
+        try:
+            with db.begin_nested():
+                db.add(DingTalkImport(**key, pending_message={
+                    "text": body, "sender": sender, "senderId": sender_id,
+                    "createTime": message.get("createTime"), "classId": class_id,
+                }))
+                db.flush()
+        except IntegrityError:
+            if db.get(DingTalkImport, key) is None:
+                raise
+    db.commit()
+
+
+def _process_pending(db: Session, family_id: str, group: DingTalkClassGroup):
+    pending = list(db.scalars(
+        select(DingTalkImport)
+        .filter_by(family_id=family_id, conversation_id=group.conversation_id)
+        .where(DingTalkImport.pending_message.is_not(None))
+    ))
+    items, errors = [], []
+    for row in pending:
+        mid, message = row.message_id, row.pending_message
+        if message is None:
+            continue
+        sender = message["sender"]
+        student = db.get(Student, row.student_id)
+        if student is None or student.family_id != family_id:
+            continue
+        row_scope = dict(family_id=family_id, student_id=row.student_id, conversation_id=group.conversation_id)
+        try:
+            claimed = db.execute(update(DingTalkImport).filter_by(**row_scope, message_id=mid)
+                                 .where(DingTalkImport.pending_message.is_not(None))
+                                 .values(pending_message=None)).rowcount
+            if not claimed:
+                db.rollback()
+                continue
+            stamp = _published_at(message)
+            if _is_attendance_notice(sender, message["text"]):
+                action = _record_attendance_notice(
+                    db, family_id=family_id, student=student,
+                    conversation_id=group.conversation_id, message_id=mid,
+                    body=message["text"], stamp=stamp,
+                )
+                db.commit()
+                items.append({"message_id": mid, "student_id": student.id,
+                              "conversation_id": group.conversation_id, "sender": sender,
+                              "executed_actions": [action]})
+                continue
+            if group.teachers:
+                subject = group.teachers.get(message.get("senderId"))
+                if not subject and settings.demo_mode:
+                    subject = group.teachers.get(sender)
+                if not subject:
+                    db.commit()
+                    continue
+            else:
+                subject = "综合"
+            result = run_dingtalk_agent_turn(
+                db, family_id=family_id, student=student,
+                user_text=message["text"], sender_nick=sender, teacher_subject=subject,
+                message_published_at=stamp, import_only=True, commit=False,
+                conversation_id=group.conversation_id,
+            )
+            if result is None:
+                raise ValueError("消息解析失败")
+            db.commit()
+            if result["executed_actions"]:
+                items.append({"message_id": mid, "student_id": student.id,
+                              "conversation_id": group.conversation_id, "sender": sender,
+                              "executed_actions": result["executed_actions"]})
+        except Exception:
+            db.rollback()
+            errors.append(f"{group.conversation_id} / {mid}：解析失败，等待重试")
+    return items, errors
 
 
 def sync_family_via_dws(
-    db: Session,
-    *,
-    family_id: str = "fam_a",
-    conversation_ids: list[str] | None = None,
+    db: Session, *, family_id: str = "fam_a", conversation_ids: list[str] | None = None,
     limit_per_conv: int = 8,
 ) -> dict[str, Any]:
     fam = db.get(Family, family_id)
     if fam is None:
-        raise ValueError(f"family_not_found: {family_id}")
-
-    if conversation_ids is None:
-        raw_cids = (fam.dingtalk_class_group_id or "").strip()
-        conversation_ids = [c.strip() for c in raw_cids.replace("，", ",").split(",") if c.strip()]
-    if not conversation_ids:
-        return {"status": "skipped", "reason": "no_conversation_ids_configured", "synced": 0}
-
-    student = db.scalar(
-        select(Student).where(Student.family_id == family_id).order_by(Student.id.asc())
-    )
-    if student is None:
-        return {"status": "skipped", "reason": "no_student_in_family", "synced": 0}
-
-    seen = _load_seen_ids()
-    synced_items: list[dict[str, Any]] = []
-    errors: list[str] = []
-
-    for cid in conversation_ids:
-        try:
-            msgs = fetch_dws_messages(cid, limit=limit_per_conv)
-        except Exception as exc:
-            logger.warning("Failed fetching dws conversation %s: %s", cid, exc)
-            errors.append(f"{cid}: {exc}")
-            continue
-
-        # Process oldest-first so chronological order is preserved
-        for m in reversed(msgs):
-            mid = str(m.get("messageId") or "").strip()
-            text = str(m.get("text") or "").strip()
-            sender = str(m.get("sender") or "学校通知").strip()
-            ctime = str(m.get("createTime") or "").strip()
-            if not mid or mid in seen or not text:
-                continue
-
-            # Strip long dingtalk:// URLs so LLM focuses on clean human content
-            clean_text = text.split("url: dingtalk://")[0].strip()
-            if not clean_text:
-                seen.add(mid)
-                continue
-
-            prompt_text = f"【自动同步自钉钉 · {sender} · {ctime}】\n{clean_text}"
-            res = run_dingtalk_agent_turn(
-                db,
-                family_id=family_id,
-                student=student,
-                user_text=prompt_text,
-                sender_nick=sender,
-            )
-            seen.add(mid)
-            synced_items.append(
-                {
-                    "message_id": mid,
-                    "sender": sender,
-                    "create_time": ctime,
-                    "provider": (res or {}).get("agent_provider", "none"),
-                    "executed_actions": (res or {}).get("executed_actions", []),
-                }
-            )
-            logger.info("Synced msg=%s sender=%s actions=%s", mid, sender, (res or {}).get("executed_actions"))
-
-    _save_seen_ids(seen)
-    return {
-        "status": "ok",
-        "family_id": family_id,
-        "student_name": student.name,
-        "conversations": conversation_ids,
-        "synced_count": len(synced_items),
-        "synced_items": synced_items,
-        "errors": errors,
-    }
+        raise ValueError("family_not_found")
+    groups = list(db.scalars(select(DingTalkClassGroup).filter_by(family_id=family_id)))
+    if conversation_ids is not None:
+        groups = [group for group in groups if group.conversation_id in conversation_ids]
+    errors, items = [], []
+    result = {"family_id": family_id, "errors": errors, "synced_count": 0, "synced_items": items}
+    if not groups:
+        if fam.dingtalk_class_group_id:
+            errors.append("请在设置中为旧会话选择对应孩子并保存")
+        return dict(result, status="unconfigured")
+    if family_id != settings.family_id:
+        errors.append("当前 DWS 登录账号未绑定此家庭")
+        return dict(result, status="failed")
+    successful_groups = 0
+    family_student_ids = set(db.scalars(select(Student.id).where(Student.family_id == family_id)))
+    for group in groups:
+        cid = group.conversation_id
+        student = db.get(Student, group.student_id)
+        scope = dict(family_id=family_id, student_id=group.student_id, conversation_id=cid)
+        state = db.scalar(select(DingTalkSyncState).filter_by(**scope))
+        group_errors, received = [], []
+        if not student or student.family_id != family_id:
+            group_errors.append(f"{cid}：请在设置中选择对应的孩子")
+        else:
+            try:
+                messages = fetch_dws_messages(
+                    cid, limit=limit_per_conv,
+                    since=as_utc(state.watermark_at) - timedelta(seconds=1) if state and state.watermark_at else None,
+                )
+                _stage_messages(db, family_id, family_student_ids, group, messages)
+                received = [at for m in messages if (at := _published_at(m))]
+            except Exception as exc:
+                db.rollback()
+                group_errors.append(f"{cid}：读取失败（{type(exc).__name__}）")
+            imported, parse_errors = _process_pending(db, family_id, group)
+            items.extend(imported)
+            group_errors.extend(parse_errors)
+        state = db.scalar(select(DingTalkSyncState).filter_by(**scope))
+        if state is None:
+            state = DingTalkSyncState(**scope)
+            db.add(state)
+        if received:
+            previous = [as_utc(state.watermark_at)] if state.watermark_at else []
+            state.watermark_at = max(received + previous)
+        if group_errors:
+            state.status = "failed"
+            state.last_error = group_errors[0]
+            errors.extend(group_errors)
+        else:
+            successful_groups += 1
+            state.status = "ok"
+            state.last_success_at = datetime.now(timezone.utc)
+            state.last_error = None
+        db.commit()
+    if errors:
+        status = "partial" if items or successful_groups else "failed"
+    else:
+        status = "ok" if items else "no_new"
+    return dict(result, status=status, synced_count=len(items))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Yami automatic DingTalk dws poller")
-    parser.add_argument("--family", default=os.environ.get("YAMI_FAMILY_ID", "fam_a"))
+    parser.add_argument("--family", default=settings.family_id)
     parser.add_argument("--cid", action="append", default=[], help="Explicit conversation ID(s)")
     parser.add_argument("--once", action="store_true", help="Run a single sync pass and exit")
     parser.add_argument("--interval", type=int, default=120, help="Polling interval in seconds")

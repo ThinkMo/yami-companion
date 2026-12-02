@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import calendar
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta, timezone
+import re
 from typing import Any, Optional
 import uuid
 
@@ -10,6 +13,7 @@ from sqlalchemy.orm import Session
 from backend.models import (
     Assignment,
     CustomTask,
+    DailyHomeworkArchive,
     DictationSession,
     EmotionSignal,
     GrowthRecord,
@@ -19,6 +23,8 @@ from backend.models import (
     Student,
     StudySession,
 )
+from backend.services.assignments import resolve_assignment_local_date
+from backend.services.study_calendar import as_utc, current_streak, family_zone, local_day, task_scheduled, task_status
 from backend.services.textbook_catalog import get_student_textbook_curriculum, parse_subject_textbooks
 
 MOOD_LABELS_CN = {
@@ -118,12 +124,16 @@ def build_growth_analytics(
 
     now = now or datetime.now(timezone.utc)
 
+    zone = family_zone(db, family_id)
+    today_date = local_day(now, zone)
+
     # 1. Habits metrics
     assignments = list(
         db.scalars(
             select(Assignment).where(
                 Assignment.family_id == family_id,
                 Assignment.student_id == student_id,
+                Assignment.subject != "家校通知",
             )
         )
     )
@@ -143,8 +153,18 @@ def build_growth_analytics(
             )
         )
     )
-    total_asg = len(assignments)
-    done_asg = sum(1 for a in assignments if a.completed)
+    homework_counts = Counter()
+    homework_done = Counter()
+    for a in assignments:
+        day = resolve_assignment_local_date(a.published_at, a.content, zone=zone)
+        homework_counts[day] += 1
+        homework_done[day] += int(a.completed)
+    for row in db.scalars(select(DailyHomeworkArchive).where(DailyHomeworkArchive.student_id == student_id)):
+        day = date.fromisoformat(row.study_day)
+        homework_counts[day] += row.total
+        homework_done[day] += row.completed
+    total_asg = sum(homework_counts.values())
+    done_asg = sum(homework_done.values())
     completion_rate = round((done_asg / total_asg) * 100) if total_asg else 0
     checked_count = sum(1 for e in events if "check" in (e.event_type or "") or "检查" in (e.summary or ""))
     help_count = sum(1 for e in events if "hint" in (e.event_type or "") or "stuck" in (e.event_type or ""))
@@ -197,8 +217,8 @@ def build_growth_analytics(
         tid = r.topic_id or r.problem_id
         if r.status == "independent_pass":
             lvl, lbl = "deep_green", "隔天独立通过"
-        elif r.status == "hint_pass":
-            lvl, lbl = "yellow", "提示后掌握"
+        elif r.status in ("hint_pass", "hinted_pass"):
+            lvl, lbl = "yellow", "提示后通过"
         else:
             lvl, lbl = "red", "待巩固"
         topic_map[tid] = {
@@ -212,48 +232,29 @@ def build_growth_analytics(
     for g in growth_rows:
         if g.category == "knowledge":
             tid = g.topic_id or g.id
-            if tid not in topic_map or topic_map[tid]["level"] in ("red", "yellow"):
+            if tid not in topic_map:
                 topic_map[tid] = {
                     "topic_id": tid,
                     "label": g.title,
                     "level": "light_green" if g.verified else "yellow",
-                    "level_cn": "已验证掌握" if g.verified else "待家长确认",
+                    "level_cn": "已确认记录" if g.verified else "待家长确认",
                     "evidence": g.evidence,
                 }
 
-    if not topic_map:
-        topic_map["unit_fraction_compare"] = {
-            "topic_id": "unit_fraction_compare",
-            "label": "单位分数大小比较（先看整体）",
-            "level": "yellow",
-            "level_cn": "练习中",
-            "evidence": "完成次日变式独立解释后升级为深绿",
-        }
-
     # 3. Non-Intrusive Emotional Wellbeing Barometer (last 7 days)
     cutoff = now - timedelta(days=7)
-    all_emos = list(
-        db.scalars(
-            select(EmotionSignal)
-            .where(
-                EmotionSignal.family_id == family_id,
-                EmotionSignal.student_id == student_id,
-            )
-            .order_by(EmotionSignal.created_at.desc())
-            .limit(30)
-        )
-    )
-    recent_emos = []
-    for e in all_emos:
-        ts = e.created_at if e.created_at.tzinfo is not None else e.created_at.replace(tzinfo=timezone.utc)
-        if ts >= cutoff:
-            recent_emos.append(e)
+    recent_emos = list(db.scalars(
+        select(EmotionSignal).where(
+            EmotionSignal.family_id == family_id, EmotionSignal.student_id == student_id,
+            EmotionSignal.created_at >= cutoff, EmotionSignal.created_at <= now,
+        ).order_by(EmotionSignal.created_at.desc())
+    ))
 
     counts = {k: 0 for k in MOOD_LABELS_CN}
     for e in recent_emos:
         counts[e.mood] = counts.get(e.mood, 0) + 1
 
-    highest_risk = "normal"
+    highest_risk = "normal" if recent_emos else "insufficient_data"
     for e in recent_emos:
         if e.risk_level == "high":
             highest_risk = "high"
@@ -264,7 +265,7 @@ def build_growth_analytics(
     latest_tip = (
         recent_emos[0].parent_tip
         if recent_emos
-        else "近期互动情绪平稳专注，继续保持先倾听思路、再给小步鼓励的沟通方式即可。"
+        else "近七天暂无可参考的情绪信号。"
     )
 
     emotion_barometer = {
@@ -298,38 +299,35 @@ def build_growth_analytics(
             )
         )
     )
-    today_date = now.date()
-    daily_rows: list[dict[str, Any]] = []
+    extra_tasks = defaultdict(list)
+    for d in dictations:
+        if d.status != "replaced":
+            day = local_day(d.completed_at or d.created_at, zone)
+            extra_tasks[day].append({"kind": "听写", "title": d.title, "done": d.status == "completed"})
+    for r in reviews:
+        if r.status not in ("expired", "skipped"):
+            day = local_day(r.completed_at or r.due_at, zone)
+            extra_tasks[day].append({
+                "kind": "巩固复练", "title": r.method_note or r.topic_id,
+                "done": r.status in ("independent_pass", "hinted_pass", "hint_pass"),
+            })
+
+    def day_totals(day: date) -> dict[str, Any]:
+        total = homework_counts[day]
+        done = homework_done[day]
+        extras = extra_tasks[day]
+        completed = sum(item["done"] for item in extras)
+        return {
+            "date": day.isoformat(), "homework_done": done, "homework_total": total,
+            "homework_pct": round(100 * done / total) if total else 0,
+            "extra_done": completed, "extra_total": len(extras),
+            "extra_completed": bool(extras) and completed == len(extras),
+        }
+
+    daily_rows = []
     for offset in range(6, -1, -1):
         day = today_date - timedelta(days=offset)
-        day_str = day.strftime("%m-%d")
-        day_asgs = [
-            a for a in assignments
-            if a.published_at and (a.published_at.date() == day)
-        ]
-        hw_total = len(day_asgs)
-        hw_done = sum(1 for a in day_asgs if a.completed)
-        hw_pct = round((hw_done / hw_total) * 100) if hw_total else 0
-
-        day_dicts = [d for d in dictations if d.created_at and d.created_at.date() == day]
-        day_revs = [r for r in reviews if r.created_at and r.created_at.date() == day]
-        extra_total = len(day_dicts) + len(day_revs)
-        extra_done = sum(1 for d in day_dicts if d.status == "completed") + sum(
-            1 for r in day_revs if r.status in ("independent_pass", "hint_pass")
-        )
-        daily_rows.append(
-            {
-                "date": day.isoformat(),
-                "label": "今天" if offset == 0 else day_str,
-                "homework_done": hw_done,
-                "homework_total": hw_total,
-                "homework_pct": hw_pct,
-                "extra_done": extra_done,
-                "extra_total": extra_total,
-                "extra_completed": (extra_total > 0 and extra_done >= extra_total),
-            }
-        )
-
+        daily_rows.append({**day_totals(day), "label": "今天" if offset == 0 else day.strftime("%m-%d")})
     today_row = daily_rows[-1]
     daily_completion = {
         "today_homework_done": today_row["homework_done"],
@@ -337,49 +335,24 @@ def build_growth_analytics(
         "today_homework_pct": today_row["homework_pct"],
         "today_extra_done": today_row["extra_done"],
         "today_extra_total": today_row["extra_total"],
-        "today_extra_tasks": [
-            {
-                "kind": "听写",
-                "title": d.title,
-                "done": d.status == "completed",
-            }
-            for d in dictations[:4]
-        ]
-        + [
-            {
-                "kind": "巩固复练",
-                "title": r.method_note or r.topic_id,
-                "done": r.status in ("independent_pass", "hint_pass"),
-            }
-            for r in reviews[:4]
-        ],
+        "today_extra_tasks": extra_tasks[today_date],
         "last_7_days": daily_rows,
     }
 
-    # 4b. Monthly Calendar Heatmap (YYYY-MM)
-    import calendar as _cal
-    target_year, target_month = today_date.year, today_date.month
-    if month and "-" in month:
+    target = today_date
+    if month:
         try:
-            parts = month.strip().split("-")
-            target_year, target_month = int(parts[0]), max(1, min(12, int(parts[1])))
-        except Exception:
+            target = date.fromisoformat(f"{month}-01")
+        except ValueError:
             pass
-    _, num_days = _cal.monthrange(target_year, target_month)
-    first_weekday = (_cal.weekday(target_year, target_month, 1) + 1) % 7  # 0=Sun .. 6=Sat
-    cal_days: list[dict[str, Any]] = []
+    target_year, target_month = target.year, target.month
+    weekday, num_days = calendar.monthrange(target_year, target_month)
+    first_weekday = (weekday + 1) % 7
+    cal_days = []
     for dnum in range(1, num_days + 1):
-        d_obj = datetime(target_year, target_month, dnum, tzinfo=timezone.utc).date()
-        d_asgs = [a for a in assignments if a.published_at and a.published_at.date() == d_obj]
-        hw_t = len(d_asgs)
-        hw_d = sum(1 for a in d_asgs if a.completed)
-        hw_p = round((hw_d / hw_t) * 100) if hw_t else 0
-        d_dicts = [x for x in dictations if x.created_at and x.created_at.date() == d_obj]
-        d_revs = [x for x in reviews if x.created_at and x.created_at.date() == d_obj]
-        ex_t = len(d_dicts) + len(d_revs)
-        ex_d = sum(1 for x in d_dicts if x.status == "completed") + sum(
-            1 for x in d_revs if x.status in ("independent_pass", "hint_pass")
-        )
+        row = day_totals(date(target_year, target_month, dnum))
+        hw_t, hw_p = row["homework_total"], row["homework_pct"]
+        ex_t, ex_d = row["extra_total"], row["extra_done"]
         if hw_t == 0 and ex_t == 0:
             lvl = 0
         elif hw_p >= 100:
@@ -390,19 +363,7 @@ def build_growth_analytics(
             lvl = 2
         else:
             lvl = 1
-        cal_days.append(
-            {
-                "date": d_obj.isoformat(),
-                "day": dnum,
-                "homework_done": hw_d,
-                "homework_total": hw_t,
-                "homework_pct": hw_p,
-                "extra_done": ex_d,
-                "extra_total": ex_t,
-                "extra_completed": (ex_t > 0 and ex_d >= ex_t),
-                "level": lvl,
-            }
-        )
+        cal_days.append({**row, "day": dnum, "level": lvl})
     monthly_calendar = {
         "month": f"{target_year:04d}-{target_month:02d}",
         "first_weekday": first_weekday,
@@ -416,35 +377,62 @@ def build_growth_analytics(
         subject_textbooks=subj_versions,
         semester="upper",
     )
-    corpus_done = " ".join(
-        [a.content for a in assignments if a.completed]
-        + [g.title + " " + g.content for g in growth_rows if g.verified]
-        + [r.method_note for r in reviews if r.status == "independent_pass"]
-    )
-    corpus_active = " ".join(
-        [a.content for a in assignments if not a.completed]
-        + [d.title for d in dictations]
-        + [r.method_note for r in reviews if r.status != "independent_pass"]
-    )
+    # Keep each piece of evidence attached to its subject and its provenance.
+    activities = [
+        (a.subject, a.content, "practiced" if a.completed else "in_progress",
+         f"{'已完成作业' if a.completed else '作业'} · {a.content}")
+        for a in assignments
+    ] + [
+        (d.subject, d.title, "practiced" if d.status == "completed" else "in_progress", f"听写 · {d.title}")
+        for d in dictations if d.status != "replaced"
+    ]
+    for r in reviews:
+        if r.status in ("expired", "skipped"):
+            continue
+        state = "mastered" if r.status == "independent_pass" else "in_progress"
+        subject = ""
+        if r.problem_id.startswith("math_"):
+            subject = "数学"
+        elif r.topic_id.startswith("dictation_"):
+            subject = r.topic_id.removeprefix("dictation_")
+        activities.append((subject, r.method_note, state,
+                           f"{'独立复练通过' if state == 'mastered' else '复练'} · {r.method_note}"))
+    for g in growth_rows:
+        if g.category == "knowledge":
+            activities.append(("", f"{g.title} {g.content}", "in_progress", f"学习记录 · {g.title} · {g.evidence}"))
 
     curriculum_progress: list[dict[str, Any]] = []
     for sub in raw_curriculum:
         units_annotated = []
         mastered_cnt = 0
         active_cnt = 0
+        lesson_frequency = Counter(lesson for u in sub["units"] for lesson in u["lessons"])
         for u in sub["units"]:
             u_title = u["title"]
-            # Match unit title or lesson names against student's real learning records
-            keywords = [u_title] + [ls for ls in u["lessons"] if len(ls) >= 2]
-            short_keys = [k[:4] for k in keywords if len(k) >= 2]
-            if any(k in corpus_done for k in short_keys):
-                st, st_cn = "mastered", "已掌握"
+            generic_unit = re.fullmatch(r"第[一二三四五六七八九十0-9]+单元", u_title)
+            lessons = [ls for ls in u["lessons"] if len(ls) >= 2 and lesson_frequency[ls] == 1]
+            evidence = []
+            statuses = set()
+            for subject, text, state, detail in activities:
+                if subject and subject != sub["subject_cn"]:
+                    continue
+                unit_match = u_title in text and (not generic_unit or subject or sub["subject_cn"] in text)
+                if unit_match or any(lesson in text for lesson in lessons):
+                    # Passing a lesson demonstrates progress within its unit.
+                    statuses.add("practiced" if state == "mastered" and not unit_match else state)
+                    if detail not in evidence:
+                        evidence.append(detail)
+            if "mastered" in statuses:
+                st, st_cn = "mastered", "有单元独立复练证据"
                 mastered_cnt += 1
-            elif any(k in corpus_active for k in short_keys) or (u["unit_index"] == 1 and sub["subject_cn"] in corpus_active + corpus_done):
+            elif "practiced" in statuses:
+                st, st_cn = "practiced", "已练习"
+                active_cnt += 1
+            elif statuses:
                 st, st_cn = "in_progress", "学习中"
                 active_cnt += 1
             else:
-                st, st_cn = "not_started", "未开始"
+                st, st_cn = "not_started", "暂无记录"
             units_annotated.append(
                 {
                     "unit_index": u["unit_index"],
@@ -452,6 +440,7 @@ def build_growth_analytics(
                     "lessons": u["lessons"],
                     "status": st,
                     "status_cn": st_cn,
+                    "evidence": evidence,
                 }
             )
         total_u = len(units_annotated)
@@ -472,12 +461,10 @@ def build_growth_analytics(
         )
 
     # 6. Detailed Teacher Praise & Classroom Performance Board
-    import re
-
     praise_rows = [
         g
-        for g in sorted(growth_rows, key=lambda x: x.created_at or now, reverse=True)
-        if g.category in ("teacher_praise", "class_performance")
+        for g in sorted(growth_rows, key=lambda x: as_utc(x.created_at or now), reverse=True)
+        if g.category in ("teacher_praise", "class_performance") or g.source_kind == "dingtalk_class_group"
     ]
     subj_counter: dict[str, int] = {}
     month_prefix = f"{target_year:04d}-{target_month:02d}"
@@ -490,11 +477,11 @@ def build_growth_analytics(
             if cand in text_blob:
                 subj = cand
                 break
-        m_teacher = re.search(r"([\u4e00-\u9fa5]{1,3}老师)", text_blob)
+        m_teacher = re.search(r"([\u4e00-\u9fa5]{1,3}老师)", g.evidence) or re.search(r"([\u4e00-\u9fa5]{1,3}老师)", text_blob)
         teacher_name = m_teacher.group(1) if m_teacher else "任课老师"
         src_label = "家长补录" if "家长补录" in (g.evidence or "") else "钉钉班级群"
         g_ts = g.created_at or now
-        g_date = g_ts.date().isoformat()
+        g_date = local_day(g_ts, zone).isoformat()
         if g_date.startswith(month_prefix):
             month_praise_count += 1
         subj_counter[subj] = subj_counter.get(subj, 0) + 1
@@ -538,10 +525,10 @@ def build_growth_analytics(
             .order_by(CustomTask.streak_days.desc(), CustomTask.created_at.desc())
         )
     )
-    today_iso = now.date().isoformat()
-    active_ct = [t for t in custom_tasks if t.status == "active"]
+    today_iso = today_date.isoformat()
+    active_ct = [t for t in custom_tasks if task_scheduled(t, today_date, zone)]
     done_today_ct = [t for t in active_ct if t.last_completed_date == today_iso]
-    max_streak = max((int(t.streak_days or 0) for t in custom_tasks), default=0)
+    max_streak = max((current_streak(t, today_date) for t in active_ct), default=0)
     hw_days_with_work = [d for d in daily_completion.get("last_7_days", []) if d["homework_total"] > 0]
     avg_hw_pct_7d = (
         round(sum(d["homework_pct"] for d in hw_days_with_work) / len(hw_days_with_work))
@@ -558,8 +545,9 @@ def build_growth_analytics(
                 "id": t.id,
                 "title": t.title,
                 "cadence": t.cadence,
-                "status": t.status,
-                "streak_days": int(t.streak_days or 0),
+                "status": task_status(t, today_date, zone),
+                "streak_days": current_streak(t, today_date),
+                "scheduled_today": task_scheduled(t, today_date, zone),
                 "done_today": t.last_completed_date == today_iso,
             }
             for t in custom_tasks

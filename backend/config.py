@@ -5,6 +5,8 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     database_url: str = "sqlite:///./yami_dev.db"
+    demo_mode: bool = False
+    family_id: str = "fam_a"  # Owner of the server-local DWS login
     pairing_code_ttl_seconds: int = 600
     session_ttl_seconds: int = 1800
     jwt_secret: str = "yami-dev-jwt-secret-change-in-prod"

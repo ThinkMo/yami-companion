@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal, Optional
 import uuid
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
 from backend.db import get_db
@@ -26,6 +26,7 @@ from backend.memory.service import (
     revoke_camera_consent_and_purge_photos,
     write_learner_memory,
 )
+from backend.models import Device, DingTalkClassGroup, DingTalkSyncState, DictationSession
 from backend.models import Assignment, ConversationTurn, CustomTask, Family, GrowthRecord, LearnerMemory, ParentNotification, ReviewItem, Student, StudentSkillConfig
 from backend.reminders.service import dispatch_parent_dingtalk_alert
 from backend.rewards.pet_service import (
@@ -40,7 +41,9 @@ from backend.rewards.pet_service import (
     upgrade_pet_habitat,
 )
 from backend.schemas import DingTalkBatchIn, DingTalkMessageIn
-from backend.services.assignments import get_student_assignments
+from backend.models import SubmissionEvidence, TaskCheckin
+from backend.services.study_calendar import as_utc, current_streak, family_zone, local_day, task_scheduled, task_status, utc_midnight
+from backend.services.assignments import get_student_assignments, resolve_assignment_local_date, set_assignment_completed
 from backend.services.auth import get_current_family_id
 from backend.services.dingtalk_sync import ingest_dingtalk_batch
 from backend.services.textbook_catalog import (
@@ -91,11 +94,29 @@ class DictationCheckIn(BaseModel):
 
 
 class GrowthFixIn(BaseModel):
-    parent_note: str
+    parent_note: Optional[str] = None
+    content: Optional[str] = Field(default=None, min_length=1)
+
+
+class AssignmentClarification(BaseModel):
+    due_at: Optional[datetime] = None
+    page_ref: Optional[str] = Field(default=None, max_length=64)
+    item_range: Optional[str] = Field(default=None, max_length=128)
+    submission_mode: Optional[Literal["none", "paper_next_day", "dingtalk_online", "photo_upload", "unknown"]] = None
+
+
+class ClassGroupIn(BaseModel):
+    conversation_id: str = Field(min_length=1, max_length=128)
+    student_id: str = Field(min_length=1, max_length=64)
+    teachers: dict[str, str] = Field(default_factory=dict)
+    student_rules: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class FamilyWebhookPatch(BaseModel):
-    dingtalk_webhook_url: str = ""
+    class_groups: Optional[list[ClassGroupIn]] = None
+    quiet_start: Optional[str] = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    quiet_end: Optional[str] = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    dingtalk_webhook_url: Optional[str] = None
     dingtalk_app_id: Optional[str] = None
     dingtalk_app_secret: Optional[str] = None
     dingtalk_class_group_id: Optional[str] = None
@@ -140,6 +161,27 @@ def guardian_textbook_catalog(grade: Optional[int] = None):
     return {"grade": grade, "subjects": get_catalog_options(grade=grade)}
 
 
+@router.get("/mode")
+def guardian_mode():
+    return {"demo_mode": settings.demo_mode}
+
+
+class StudentCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=24)
+    grade: int = Field(ge=1, le=9)
+
+
+@router.post("/students")
+def guardian_create_student(body: StudentCreate, family_id: str = Depends(get_current_family_id), db: Session = Depends(get_db)):
+    if not body.name.strip():
+        raise HTTPException(422, "请填写孩子姓名")
+    row = Student(id=f"stu_{uuid.uuid4().hex}", family_id=family_id, name=body.name.strip(),
+                  grade=body.grade, graphiti_group_id=f"grp_{uuid.uuid4().hex}")
+    db.add(row)
+    db.commit()
+    return {"student_id": row.id, "name": row.name, "grade": row.grade}
+
+
 @router.get("/students")
 def guardian_list_students(
     x_family_id: str = Depends(get_current_family_id),
@@ -169,6 +211,8 @@ def guardian_list_students(
 @router.get("/students/{student_id}/today")
 def guardian_today(
     student_id: str,
+    tz_offset_min: Optional[int] = None,
+    target_date: Optional[str] = None,
     x_family_id: str = Depends(get_current_family_id),
     db: Session = Depends(get_db),
 ):
@@ -177,20 +221,60 @@ def guardian_today(
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-    needs_action = [
-        a.model_dump()
-        for a in data.assignments
-        if a.submission_status == "needs_parent" or a.needs_parent_confirm or a.subject == "家校通知"
-    ]
-    all_asgs = [a.model_dump() for a in data.assignments if a.subject != "家校通知"]
+    now_utc = datetime.now(timezone.utc)
+    zone = family_zone(db, x_family_id, tz_offset_min)
+    today_local = local_day(now_utc, zone)
+    view_day = today_local
+    if target_date:
+        try:
+            view_day = date.fromisoformat(target_date.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="invalid_target_date") from exc
+    is_today = view_day == today_local
+    view_start = utc_midnight(view_day, zone)
+    view_end = utc_midnight(view_day + timedelta(days=1), zone)
+
+    needs_action: list[dict] = []
+    day_notices: list[dict] = []
+    handled_notices: list[dict] = []
+    today_asgs: list[dict] = []
+    past_asgs: list[dict] = []
+    future_asgs: list[dict] = []
+    for a in data.assignments:
+        item_day = resolve_assignment_local_date(
+            a.published_at,
+            a.content,
+            zone=zone,
+            reference_now=now_utc,
+        )
+        dumped = a.model_dump()
+        dumped["assignment_date"] = item_day.isoformat()
+        if a.subject == "家校通知":
+            if item_day == view_day:
+                day_notices.append(dumped)
+            if a.completed:
+                handled_notices.append(dumped)
+            elif item_day == view_day or (is_today and not a.completed):
+                needs_action.append(dumped)
+            continue
+        if (a.submission_status == "needs_parent" or a.needs_parent_confirm) and (item_day == view_day or is_today):
+            needs_action.append(dumped)
+        if item_day > view_day:
+            future_asgs.append(dumped)
+        elif item_day == view_day:
+            today_asgs.append(dumped)
+        else:
+            past_asgs.append(dumped)
+    past_asgs.sort(key=lambda x: x.get("assignment_date") or "", reverse=True)
+
     previews = [
         a
-        for a in all_asgs
+        for a in today_asgs
         if "预习" in (a.get("content") or "") or a.get("subject") in ("预习", "每日任务")
     ]
     homework_items = [
         a
-        for a in all_asgs
+        for a in today_asgs
         if "预习" not in (a.get("content") or "") and a.get("subject") not in ("预习", "每日任务")
     ]
 
@@ -200,6 +284,8 @@ def guardian_today(
             .where(
                 ReviewItem.family_id == x_family_id,
                 ReviewItem.student_id == student_id,
+                ReviewItem.due_at < view_end,
+                ReviewItem.status.in_(("scheduled", "pending", "pending_verify")),
             )
             .order_by(ReviewItem.due_at.asc())
             .limit(8)
@@ -224,10 +310,13 @@ def guardian_today(
                 GrowthRecord.family_id == x_family_id,
                 GrowthRecord.student_id == student_id,
                 GrowthRecord.deleted.is_(False),
-                GrowthRecord.category.in_(("teacher_praise", "habit", "knowledge")),
+                GrowthRecord.created_at >= view_start,
+                GrowthRecord.created_at < view_end,
+                or_(GrowthRecord.category.in_(("teacher_praise", "class_performance")),
+                    GrowthRecord.source_kind == "dingtalk_class_group"),
             )
             .order_by(GrowthRecord.created_at.desc())
-            .limit(6)
+            .limit(12)
         )
     )
     class_performances = [
@@ -246,11 +335,19 @@ def guardian_today(
     return {
         "student_id": data.student_id,
         "student_name": data.student_name,
+        "today_date": today_local.isoformat(),
+        "selected_date": view_day.isoformat(),
+        "is_today": is_today,
+        "timezone": str(zone),
+        "future_assignments": future_asgs,
+        "handled_notices": handled_notices,
+        "day_notices": day_notices,
         "sync_status": data.sync_status,
         "last_sync_at": data.last_sync_at,
         "stale_warning": data.stale_warning,
         "needs_action": needs_action,
-        "assignments": all_asgs,
+        "assignments": today_asgs,
+        "past_assignments": past_asgs,
         "stages": {
             "review": review_items,
             "homework": homework_items,
@@ -260,15 +357,16 @@ def guardian_today(
     }
 
 
-def _serialize_custom_task(t: CustomTask, today_iso: str) -> dict:
+def _serialize_custom_task(t: CustomTask, today: date, zone) -> dict:
     return {
         "id": t.id,
         "title": t.title,
         "cadence": t.cadence,
-        "status": t.status,
-        "done_today": t.last_completed_date == today_iso,
+        "status": task_status(t, today, zone),
+        "done_today": t.last_completed_date == today.isoformat(),
+        "scheduled_today": task_scheduled(t, today, zone),
         "last_completed_date": t.last_completed_date,
-        "streak_days": t.streak_days,
+        "streak_days": current_streak(t, today),
         "created_at": t.created_at,
     }
 
@@ -289,6 +387,7 @@ class CustomTaskPatch(BaseModel):
 def list_custom_tasks(
     student_id: str,
     status: Optional[str] = None,
+    scheduled_only: bool = False,
     x_family_id: str = Depends(get_current_family_id),
     db: Session = Depends(get_db),
 ):
@@ -304,8 +403,13 @@ def list_custom_tasks(
     else:
         stmt = stmt.where(CustomTask.status != "archived")
     rows = list(db.scalars(stmt.order_by(CustomTask.created_at.desc())))
-    today_iso = datetime.now(timezone.utc).date().isoformat()
-    return [_serialize_custom_task(t, today_iso) for t in rows]
+    zone = family_zone(db, x_family_id)
+    day = local_day(datetime.now(timezone.utc), zone)
+    return [
+        _serialize_custom_task(t, day, zone) for t in rows
+        if (status not in ("active", "paused", "expired", "archived") or task_status(t, day, zone) == status)
+        and (not scheduled_only or task_scheduled(t, day, zone))
+    ]
 
 
 @router.post("/students/{student_id}/custom-tasks")
@@ -329,8 +433,8 @@ def create_custom_task(
     )
     db.add(t)
     db.commit()
-    today_iso = datetime.now(timezone.utc).date().isoformat()
-    return _serialize_custom_task(t, today_iso)
+    zone = family_zone(db, x_family_id)
+    return _serialize_custom_task(t, local_day(datetime.now(timezone.utc), zone), zone)
 
 
 @router.patch("/students/{student_id}/custom-tasks/{task_id}")
@@ -341,10 +445,12 @@ def update_custom_task(
     x_family_id: str = Depends(get_current_family_id),
     db: Session = Depends(get_db),
 ):
-    t = db.get(CustomTask, task_id)
+    t = db.get(CustomTask, task_id, with_for_update=True)
     if t is None or t.family_id != x_family_id or t.student_id != student_id:
         raise HTTPException(status_code=404, detail="custom_task_not_found")
-    today_iso = datetime.now(timezone.utc).date().isoformat()
+    zone = family_zone(db, x_family_id)
+    day = local_day(datetime.now(timezone.utc), zone)
+    today_iso = day.isoformat()
     if body.title is not None:
         t.title = body.title.strip()
     if body.cadence is not None:
@@ -352,14 +458,22 @@ def update_custom_task(
     if body.status is not None:
         t.status = body.status
     if body.done_today is not None:
+        if not task_scheduled(t, day, zone):
+            db.rollback()
+            raise HTTPException(status_code=409, detail="custom_task_not_scheduled_today")
         if body.done_today and t.last_completed_date != today_iso:
+            db.add(TaskCheckin(task_id=t.id, study_day=today_iso,
+                               previous_date=t.last_completed_date, previous_streak=t.streak_days or 0))
+            t.streak_days = current_streak(t, day) + 1
             t.last_completed_date = today_iso
-            t.streak_days = (t.streak_days or 0) + 1
         elif not body.done_today and t.last_completed_date == today_iso:
-            t.last_completed_date = None
-            t.streak_days = max(0, (t.streak_days or 0) - 1)
+            entry = db.get(TaskCheckin, (t.id, today_iso))
+            t.last_completed_date = entry.previous_date if entry else None
+            t.streak_days = entry.previous_streak if entry else 0
+            if entry:
+                db.delete(entry)
     db.commit()
-    return _serialize_custom_task(t, today_iso)
+    return _serialize_custom_task(t, day, zone)
 
 
 @router.delete("/students/{student_id}/custom-tasks/{task_id}")
@@ -372,6 +486,7 @@ def delete_custom_task(
     t = db.get(CustomTask, task_id)
     if t is None or t.family_id != x_family_id or t.student_id != student_id:
         raise HTTPException(status_code=404, detail="custom_task_not_found")
+    db.execute(delete(TaskCheckin).where(TaskCheckin.task_id == t.id))
     db.delete(t)
     db.commit()
     return {"id": task_id, "deleted": True}
@@ -434,6 +549,7 @@ def create_teacher_praise(
         title=body.title.strip(),
         content=body.content.strip(),
         evidence=f"家长补录 · {subj} · {teacher}",
+        source_kind="parent_report",
         verified=True,
         deleted=False,
     )
@@ -542,6 +658,8 @@ def guardian_update_student_skill(
 def guardian_growth(
     student_id: str,
     category: Optional[str] = None,
+    start: Optional[date] = None,
+    end: Optional[date] = None,
     x_family_id: str = Depends(get_current_family_id),
     db: Session = Depends(get_db),
 ):
@@ -557,6 +675,13 @@ def guardian_growth(
         )
         .order_by(GrowthRecord.created_at.desc())
     )
+    zone = family_zone(db, x_family_id)
+    if start and end and start > end:
+        raise HTTPException(status_code=422, detail="invalid_date_range")
+    if start:
+        stmt = stmt.where(GrowthRecord.created_at >= utc_midnight(start, zone))
+    if end:
+        stmt = stmt.where(GrowthRecord.created_at < utc_midnight(end + timedelta(days=1), zone))
     if category:
         stmt = stmt.where(GrowthRecord.category == category)
     rows = list(db.scalars(stmt))
@@ -586,9 +711,14 @@ def guardian_fix_growth(
     rec = db.get(GrowthRecord, growth_id)
     if rec is None or rec.family_id != x_family_id or rec.student_id != student_id or rec.deleted:
         raise HTTPException(status_code=404, detail="growth_not_found")
-    rec.parent_note = payload.parent_note.strip()
+    if payload.parent_note is not None:
+        rec.parent_note = payload.parent_note.strip()
+    if payload.content is not None:
+        if not payload.content.strip():
+            raise HTTPException(status_code=422, detail="empty_growth_content")
+        rec.content = payload.content.strip()
     db.commit()
-    return {"id": rec.id, "parent_note": rec.parent_note}
+    return {"id": rec.id, "content": rec.content, "parent_note": rec.parent_note}
 
 
 @router.delete("/students/{student_id}/growth/{growth_id}")
@@ -716,8 +846,9 @@ def guardian_simulate_pet_time(
 def guardian_conversations(
     student_id: str,
     limit: int = 30,
-    day: Optional[str] = None,
-    tz_offset_min: int = 0,
+    day: Optional[date] = None,
+    offset: int = 0,
+    tz_offset_min: Optional[int] = None,
     x_family_id: str = Depends(get_current_family_id),
     db: Session = Depends(get_db),
 ):
@@ -733,42 +864,17 @@ def guardian_conversations(
         .order_by(ConversationTurn.id.desc())
     )
     cap = max(1, min(limit, 100))
-    utc_start: Optional[datetime] = None
-    utc_end: Optional[datetime] = None
-    if day and len(day.strip()) == 10:
-        try:
-            local_start = datetime.strptime(day.strip(), "%Y-%m-%d")
-            # JS Date.getTimezoneOffset() returns (UTC - Local) in minutes, so Local + offset = UTC
-            offset = timedelta(minutes=max(-840, min(840, int(tz_offset_min or 0))))
-            utc_start = (local_start + offset).replace(tzinfo=timezone.utc)
-            utc_end = utc_start + timedelta(days=1)
-        except ValueError:
-            pass
-
-    # Normalize naive (SQLite) & tz-aware (PostgreSQL) timestamps consistently in UTC
-    raw_rows = list(db.scalars(stmt.limit(500 if utc_start is not None else cap)))
-    matched: list[dict] = []
-    for r in raw_rows:
-        ts = r.created_at
-        if ts is not None:
-            ts_utc = ts.astimezone(timezone.utc) if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
-        else:
-            ts_utc = None
-        if utc_start is not None and utc_end is not None:
-            if ts_utc is None or not (utc_start <= ts_utc < utc_end):
-                continue
-        matched.append(
-            {
-                "id": r.id,
-                "skill_name": r.skill_name,
-                "user_text": r.user_text,
-                "assistant_text": r.assistant_text,
-                "created_at": ts_utc.isoformat().replace("+00:00", "Z") if ts_utc is not None else None,
-            }
+    if day:
+        zone = family_zone(db, x_family_id, tz_offset_min)
+        stmt = stmt.where(
+            ConversationTurn.created_at >= utc_midnight(day, zone),
+            ConversationTurn.created_at < utc_midnight(day + timedelta(days=1), zone),
         )
-        if len(matched) >= cap:
-            break
-    return matched
+    return [
+        {"id": r.id, "skill_name": r.skill_name, "user_text": r.user_text,
+         "assistant_text": r.assistant_text, "created_at": as_utc(r.created_at).isoformat().replace("+00:00", "Z")}
+        for r in db.scalars(stmt.offset(max(offset, 0)).limit(cap))
+    ]
 
 
 @router.delete("/students/{student_id}/conversations")
@@ -806,7 +912,7 @@ def guardian_add_manual_assignment(
     if student is None or student.family_id != x_family_id:
         raise HTTPException(status_code=403, detail="student_outside_family")
     import uuid
-    from datetime import datetime, timedelta, timezone
+    from datetime import date, datetime, timedelta, timezone
 
     now = datetime.now(timezone.utc)
     asg = Assignment(
@@ -846,10 +952,9 @@ def guardian_toggle_assignment_complete(
     asg = db.get(Assignment, assignment_id)
     if asg is None or asg.family_id != x_family_id or asg.student_id != student_id:
         raise HTTPException(status_code=404, detail="assignment_not_found")
-    asg.completed = bool(body.completed)
-    asg.completed_at = datetime.now(timezone.utc) if asg.completed else None
+    reward = set_assignment_completed(db, asg, body.completed, datetime.now(timezone.utc))
     db.commit()
-    return {"assignment_id": asg.id, "completed": asg.completed, "completed_at": asg.completed_at}
+    return {"assignment_id": asg.id, "pet_coins_gained": reward, "completed": asg.completed, "completed_at": asg.completed_at}
 
 
 @router.delete("/students/{student_id}/assignments/{assignment_id}")
@@ -883,12 +988,28 @@ def guardian_get_webhook(
             .limit(10)
         )
     )
+    groups = db.scalars(select(DingTalkClassGroup).where(DingTalkClassGroup.family_id == x_family_id)
+                        .order_by(DingTalkClassGroup.student_id, DingTalkClassGroup.conversation_id)).all()
+    states = db.scalars(select(DingTalkSyncState).where(DingTalkSyncState.family_id == x_family_id)).all()
+    by_group = {(item.student_id, item.conversation_id): item for item in states}
+    sources = []
+    for group in groups:
+        state = by_group.get((group.student_id, group.conversation_id))
+        sources.append({"student_id": group.student_id, "conversation_id": group.conversation_id,
+                        "status": state.status if state else "never_synced",
+                        "last_received_at": state.watermark_at if state else None,
+                        "last_success_at": state.last_success_at if state else None})
     return {
         "family_id": fam.id,
         "dingtalk_webhook_url": fam.dingtalk_webhook_url or "",
         "dingtalk_app_id": fam.dingtalk_app_id or "",
         "dingtalk_app_secret_configured": bool(fam.dingtalk_app_secret),
         "dingtalk_class_group_id": fam.dingtalk_class_group_id or "",
+        "class_groups": [{"student_id": g.student_id, "conversation_id": g.conversation_id,
+                          "teachers": g.teachers or {}, "student_rules": g.student_rules or {}} for g in groups],
+        "sync_sources": sources,
+        "quiet_start": f"{fam.quiet_start_hour:02}:{fam.quiet_start_minute:02}",
+        "quiet_end": f"{fam.quiet_end_hour:02}:{fam.quiet_end_minute:02}",
         "recent_alerts": [
             {"id": a.id, "kind": a.kind, "summary": a.summary, "status": a.status, "created_at": a.created_at}
             for a in alerts
@@ -905,21 +1026,46 @@ def guardian_update_webhook(
     fam = db.get(Family, x_family_id)
     if fam is None:
         raise HTTPException(status_code=404, detail="family_not_found")
-    fam.dingtalk_webhook_url = payload.dingtalk_webhook_url.strip() or None
+    if payload.class_groups is not None:
+        student_ids = set(db.scalars(select(Student.id).where(Student.family_id == x_family_id)))
+        incoming = {}
+        for group in payload.class_groups:
+            cid = group.conversation_id.strip()
+            if group.student_id not in student_ids or not cid or cid in incoming:
+                raise HTTPException(status_code=422, detail="请为每个班群选择本家庭的一位学生")
+            incoming[cid] = group
+        groups = db.scalars(select(DingTalkClassGroup).where(DingTalkClassGroup.family_id == x_family_id)).all()
+        for group in groups:
+            if group.conversation_id not in incoming:
+                db.delete(group)
+        for cid, entry in incoming.items():
+            cleaned_rules = {
+                sid: [kw.strip() for kw in kws if kw.strip()]
+                for sid, kws in (entry.student_rules or {}).items()
+                if sid in student_ids and any(kw.strip() for kw in kws)
+            }
+            db.merge(DingTalkClassGroup(
+                family_id=x_family_id,
+                conversation_id=cid,
+                student_id=entry.student_id,
+                teachers={k.strip(): v.strip() for k, v in entry.teachers.items() if k.strip()},
+                student_rules=cleaned_rules,
+            ))
+        fam.dingtalk_class_group_id = None
+    if payload.quiet_start is not None:
+        fam.quiet_start_hour, fam.quiet_start_minute = map(int, payload.quiet_start.split(":"))
+    if payload.quiet_end is not None:
+        fam.quiet_end_hour, fam.quiet_end_minute = map(int, payload.quiet_end.split(":"))
+    if payload.dingtalk_webhook_url is not None:
+        fam.dingtalk_webhook_url = payload.dingtalk_webhook_url.strip() or None
     if payload.dingtalk_app_id is not None:
         fam.dingtalk_app_id = payload.dingtalk_app_id.strip() or None
     if payload.dingtalk_app_secret is not None and payload.dingtalk_app_secret.strip():
         fam.dingtalk_app_secret = payload.dingtalk_app_secret.strip()
-    if payload.dingtalk_class_group_id is not None:
+    if payload.dingtalk_class_group_id is not None and payload.class_groups is None:
         fam.dingtalk_class_group_id = payload.dingtalk_class_group_id.strip() or None
     db.commit()
-    return {
-        "family_id": fam.id,
-        "dingtalk_webhook_url": fam.dingtalk_webhook_url or "",
-        "dingtalk_app_id": fam.dingtalk_app_id or "",
-        "dingtalk_app_secret_configured": bool(fam.dingtalk_app_secret),
-        "dingtalk_class_group_id": fam.dingtalk_class_group_id or "",
-    }
+    return guardian_get_webhook(x_family_id, db)
 
 
 @router.post("/family/webhook/test")
@@ -1050,6 +1196,8 @@ def api_create_dictation(
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     prompt = dictation_action(db, session_id=sess.id, action="current")
     return {"session_id": sess.id, "title": sess.title, "prompt": prompt.__dict__}
 
@@ -1087,25 +1235,58 @@ def api_create_natural_dictation(
     }
 
 
+@router.get("/students/{student_id}/dictations")
+def guardian_dictations(student_id: str, family_id: str = Depends(get_current_family_id), db: Session = Depends(get_db)):
+    student = db.get(Student, student_id)
+    if not student or student.family_id != family_id:
+        raise HTTPException(404, "student_not_found")
+    online = db.scalar(select(Device.id).where(
+        Device.family_id == family_id, Device.revoked.is_(False), Device.profile_seen_student_id == student_id,
+        Device.profile_seen_at >= datetime.now(timezone.utc) - timedelta(seconds=45),
+    ).limit(1)) is not None
+    rows = db.scalars(select(DictationSession).where(
+        DictationSession.family_id == family_id, DictationSession.student_id == student_id
+    ).order_by(DictationSession.created_at.desc()).limit(50))
+    return [{
+        "session_id": row.id, "title": row.title, "status": row.status, "current_index": row.current_index,
+        "word_count": len(row.words), "received_at": row.received_at,
+        "device_online": online, "delivered_at": row.delivered_at,
+        "words": [{"word": w.word, "skipped": w.skipped} for w in row.words]
+                 if row.status in ("self_check", "completed") else [],
+    } for row in rows]
+
+
+def owned_dictation(session_id: str, family_id: str = Depends(get_current_family_id),
+                    db: Session = Depends(get_db)) -> DictationSession:
+    session = db.get(DictationSession, session_id)
+    if session is None or session.family_id != family_id:
+        raise HTTPException(404, "dictation_session_not_found")
+    return session
+
+
 @router.post("/dictation/{session_id}/step")
-def api_dictation_step(session_id: str, payload: DictationActionIn, db: Session = Depends(get_db)):
+def api_dictation_step(payload: DictationActionIn, session: DictationSession = Depends(owned_dictation),
+                       db: Session = Depends(get_db)):
+    from backend.learning.dictation import skill_enabled
+    if not skill_enabled(db, session.student_id, "voice-dictation"):
+        raise HTTPException(403, "听写技能已暂停")
     try:
-        prompt = dictation_action(db, session_id=session_id, action=payload.action)
+        prompt = dictation_action(db, session_id=session.id, action=payload.action)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(409, str(exc)) from exc
     return prompt.__dict__
 
 
 @router.post("/dictation/{session_id}/self-check")
-def api_dictation_self_check(session_id: str, payload: DictationCheckIn, db: Session = Depends(get_db)):
+def api_dictation_self_check(payload: DictationCheckIn, session: DictationSession = Depends(owned_dictation),
+                             db: Session = Depends(get_db)):
     try:
-        sess, queued = complete_dictation_self_check(db, session_id=session_id, missed_words=payload.missed_words)
+        sess, _ = complete_dictation_self_check(db, session_id=session.id, missed_words=payload.missed_words)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(409, str(exc)) from exc
     return {
-        "session_id": sess.id,
-        "status": sess.status,
-        "queued_review_words": [q.problem_id for q in queued],
+        "session_id": sess.id, "status": sess.status,
+        "queued_review_words": [f"dictation_word:{w.word}" for w in sess.words if w.self_check_correct is False],
     }
 
 
@@ -1129,16 +1310,53 @@ def guardian_confirm_submission(
     return {"assignment_id": assignment_id, "submission_status": resolved}
 
 
+@router.get("/students/{student_id}/assignments/{assignment_id}/photo")
+def guardian_submission_photo(
+    student_id: str,
+    assignment_id: str,
+    x_family_id: str = Depends(get_current_family_id),
+    db: Session = Depends(get_db),
+):
+    row = db.execute(
+        select(SubmissionEvidence.photo_object_key, SubmissionEvidence.photo_data)
+        .join(Assignment, Assignment.id == SubmissionEvidence.assignment_id)
+        .join(Student, Student.id == Assignment.student_id)
+        .where(Assignment.id == assignment_id, Assignment.student_id == student_id,
+               Student.family_id == x_family_id, Assignment.family_id == x_family_id,
+               Student.camera_consent.is_(True), SubmissionEvidence.student_id == student_id,
+               SubmissionEvidence.photo_data.is_not(None),
+               SubmissionEvidence.photo_expires_at > datetime.now(timezone.utc))
+        .order_by(SubmissionEvidence.created_at.desc(), SubmissionEvidence.id.desc()).limit(1)
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="submission_photo_unavailable")
+    mime = "image/png" if (row.photo_object_key or "").endswith(".png") else "image/jpeg"
+    return Response(row.photo_data, media_type=mime, headers={"Cache-Control": "private, no-store",
+                                                             "X-Content-Type-Options": "nosniff"})
+
+
 @router.post("/students/{student_id}/assignments/{assignment_id}/confirm-unclear")
 def guardian_confirm_unclear(
     student_id: str,
     assignment_id: str,
+    body: Optional[AssignmentClarification] = None,
     x_family_id: str = Depends(get_current_family_id),
     db: Session = Depends(get_db),
 ):
     asg = db.get(Assignment, assignment_id)
     if asg is None or asg.family_id != x_family_id or asg.student_id != student_id:
         raise HTTPException(status_code=403, detail="assignment_outside_student_scope")
+    if body:
+        for field, value in body.model_dump(exclude_none=True).items():
+            if field == "due_at":
+                if value.tzinfo is None:
+                    value = value.replace(tzinfo=family_zone(db, x_family_id))
+                value = as_utc(value)
+                asg.expires_at = max(as_utc(asg.expires_at), value + timedelta(days=7))
+            setattr(asg, field, value)
+    if asg.subject == "家校通知":
+        asg.completed = True
+        asg.completed_at = asg.completed_at or datetime.now(timezone.utc)
     asg.needs_parent_confirm = False
     asg.unclear_reason = None
     db.commit()
@@ -1147,7 +1365,9 @@ def guardian_confirm_unclear(
 
 @router.post("/dev/seed-demo")
 def seed_demo_data(db: Session = Depends(get_db)):
-    """Idempotently seeds demo family, two students, assignments, growth, and memories for local preview."""
+    """Seed the local demonstration family only when launched in demo mode."""
+    if not settings.demo_mode:
+        raise HTTPException(404, "demo_disabled")
     now = datetime.now(timezone.utc)
     if db.get(Family, "fam_a") is None:
         db.add(Family(id="fam_a", name="小禾乐乐家", dingtalk_webhook_url="https://oapi.dingtalk.com/robot/send?access_token=demo"))

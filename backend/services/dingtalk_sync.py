@@ -11,6 +11,7 @@ from backend.memory.service import write_learner_memory
 from backend.models import Assignment, AssignmentRevision, DingTalkSyncState, GrowthRecord, Reminder, Student
 from backend.reminders.service import dispatch_parent_dingtalk_alert
 from backend.schemas import DingTalkBatchIn, DingTalkSyncResult
+from backend.services.study_calendar import as_utc
 
 
 def utcnow() -> datetime:
@@ -22,6 +23,7 @@ def ingest_dingtalk_batch(
     batch: DingTalkBatchIn,
     *,
     now: Optional[datetime] = None,
+    commit: bool = True,
 ) -> DingTalkSyncResult:
     """
     Bounded incremental DingTalk sync:
@@ -31,7 +33,7 @@ def ingest_dingtalk_batch(
     - Handles idempotent overlap windows and teacher revisions.
     - Advances watermark ONLY when page_complete=True.
     """
-    now = now or utcnow()
+    now = as_utc(now or utcnow())
     student = db.get(Student, batch.student_id)
     if student is None or student.family_id != batch.family_id:
         raise PermissionError("student_outside_family")
@@ -87,6 +89,9 @@ def ingest_dingtalk_batch(
             skipped_untrusted += 1
             continue
 
+        published_at = as_utc(msg.published_at)
+        due_at = as_utc(msg.due_at) if msg.due_at else None
+
         attachment_issues = [
             f"{a.kind}:{a.status}" for a in msg.attachments if a.status != "ok"
         ]
@@ -123,7 +128,7 @@ def ingest_dingtalk_batch(
                 target.page_ref = msg.page_ref
                 target.item_range = msg.item_range
                 target.submission_mode = msg.submission_mode
-                target.due_at = msg.due_at
+                target.due_at = due_at
                 target.needs_parent_confirm = needs_confirm
                 target.unclear_reason = msg.unclear_reason
                 target.attachment_warning = attachment_warning
@@ -135,7 +140,7 @@ def ingest_dingtalk_batch(
                         content=msg.content,
                         page_ref=msg.page_ref,
                         item_range=msg.item_range,
-                        published_at=msg.published_at,
+                        published_at=published_at,
                     )
                 )
                 # Invalidate stale reminders tied to older versions of this assignment
@@ -168,7 +173,7 @@ def ingest_dingtalk_batch(
             continue
 
         # Case 3: New assignment
-        expires_at = (msg.due_at or now) + timedelta(days=7)
+        expires_at = (due_at or now) + timedelta(days=7)
         assignment = Assignment(
             id=f"asg_{uuid.uuid4().hex[:12]}",
             family_id=batch.family_id,
@@ -182,8 +187,8 @@ def ingest_dingtalk_batch(
             page_ref=msg.page_ref,
             item_range=msg.item_range,
             submission_mode=msg.submission_mode,
-            due_at=msg.due_at,
-            published_at=msg.published_at,
+            due_at=due_at,
+            published_at=published_at,
             version=1,
             needs_parent_confirm=needs_confirm,
             unclear_reason=msg.unclear_reason,
@@ -200,7 +205,7 @@ def ingest_dingtalk_batch(
                 content=msg.content,
                 page_ref=msg.page_ref,
                 item_range=msg.item_range,
-                published_at=msg.published_at,
+                published_at=published_at,
             )
         )
         created += 1
@@ -211,11 +216,14 @@ def ingest_dingtalk_batch(
     sync_state.status = "ok"
     sync_state.last_error = None
     if batch.page_complete:
-        sync_state.watermark_at = batch.watermark_at
+        sync_state.watermark_at = as_utc(batch.watermark_at) if batch.watermark_at else None
         sync_state.last_success_at = now
         watermark_advanced = True
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return DingTalkSyncResult(
         status="ok",
         watermark_advanced=watermark_advanced,

@@ -63,7 +63,7 @@ class DingTalkMessageIn(BaseModel):
     content: str
     page_ref: Optional[str] = None
     item_range: Optional[str] = None
-    submission_mode: Literal["dingtalk_online", "paper_next_day", "oral", "none", "unknown"] = "unknown"
+    submission_mode: Literal["dingtalk_online", "paper_next_day", "photo_upload", "oral", "none", "unknown"] = "unknown"
     due_at: Optional[datetime] = None
     unclear_reason: Optional[str] = None
     attachments: list[DingTalkAttachmentIn] = Field(default_factory=list)
@@ -98,6 +98,7 @@ class AssignmentOut(BaseModel):
     page_ref: Optional[str]
     item_range: Optional[str]
     submission_mode: str
+    has_photo: bool = False
     submission_status: str
     due_at: Optional[datetime]
     published_at: datetime

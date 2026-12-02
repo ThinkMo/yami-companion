@@ -21,7 +21,6 @@ from sqlalchemy.orm import Session
 
 from backend.config import settings
 from backend.learning.dictation import start_dictation_from_request
-from backend.memory.service import write_learner_memory
 from backend.models import Assignment, GrowthRecord, Student
 from backend.reminders.service import schedule_or_reschedule_reminder
 from backend.schemas import DingTalkBatchIn, DingTalkMessageIn
@@ -215,6 +214,11 @@ def run_dingtalk_agent_turn(
     sender_nick: str = "家长",
     image_bytes: Optional[bytes] = None,
     mime_type: str = "image/jpeg",
+    message_published_at: Optional[datetime] = None,
+    import_only: bool = False,
+    conversation_id: str = "dingtalk_agent",
+    teacher_subject: str = "综合",
+    commit: bool = True,
 ) -> Optional[dict[str, Any]]:
     """Run Doubao Seed 2.1 (multimodal) + DeepSeek Harness on a DingTalk message and execute actions.
 
@@ -264,7 +268,7 @@ def run_dingtalk_agent_turn(
         except Exception as exc:
             logger.warning("DeepSeek DingTalk agent failed (%s)", exc)
 
-    if plan is None:
+    if plan is None or not isinstance(plan.get("actions"), list):
         return None
 
     now = datetime.now(timezone.utc)
@@ -284,6 +288,8 @@ def run_dingtalk_agent_turn(
         if not isinstance(act, dict):
             continue
         atype = act.get("type")
+        if import_only and atype not in {"add_assignment", "add_todo", "add_praise"}:
+            continue
         if atype == "clear_assignments":
             for a in existing_asgs:
                 db.delete(a)
@@ -294,25 +300,26 @@ def run_dingtalk_agent_turn(
             content = str(act.get("content") or "").strip()
             if not content:
                 continue
-            subj = str(act.get("subject") or "其他").strip()[:16]
+            subj = str(act.get("subject") or teacher_subject).strip()[:16]
             pref = str(act.get("page_ref") or "").strip()[:32] or None
-            if _is_duplicate_assignment(existing_asgs, subj, content, pref):
+            if conversation_id == "dingtalk_agent" and _is_duplicate_assignment(existing_asgs, subj, content, pref):
                 executed.append(f"已存在相似作业，自动去重跳过：{subj} · {content[:24]}")
                 continue
             smode = str(act.get("submission_mode") or "paper_next_day").strip()
-            if smode not in ("paper_next_day", "dingtalk_online", "photo_upload", "none"):
+            if smode not in ("paper_next_day", "dingtalk_online", "photo_upload", "none", "unknown"):
                 smode = "paper_next_day"
+            pub_dt = message_published_at or now
             batch_msgs.append(
                 DingTalkMessageIn(
                     message_id=f"ag_{uuid.uuid4().hex[:10]}_{idx}",
                     sender_id="dingtalk_agent",
                     sender_name=sender_nick,
-                    published_at=now,
+                    published_at=pub_dt,
                     subject=subj,
                     content=content,
                     page_ref=pref,
                     submission_mode=smode,
-                    due_at=now + timedelta(hours=16),
+                    due_at=pub_dt + timedelta(hours=16),
                 )
             )
             # Track in-batch dedup as well
@@ -321,7 +328,7 @@ def run_dingtalk_agent_turn(
                     id="tmp", family_id=family_id, student_id=student.id,
                     source_conversation_id="", source_message_id="", sender_id="",
                     subject=subj, content=content, page_ref=pref,
-                    published_at=now, expires_at=now,
+                    published_at=pub_dt, expires_at=now,
                 )
             )
             executed.append(f"录入作业：{subj} · {content}")
@@ -330,14 +337,14 @@ def run_dingtalk_agent_turn(
             if not content:
                 continue
             subj = str(act.get("subject") or "家校通知").strip()[:16]
-            if _is_duplicate_assignment(existing_asgs, subj, content):
+            if conversation_id == "dingtalk_agent" and _is_duplicate_assignment(existing_asgs, subj, content):
                 executed.append(f"已存在相同待办，自动去重跳过：{content[:26]}")
                 continue
             asg = Assignment(
                 id=f"todo_{uuid.uuid4().hex[:10]}",
                 family_id=family_id,
                 student_id=student.id,
-                source_conversation_id="dingtalk_agent_todo",
+                source_conversation_id=conversation_id,
                 source_message_id=f"todo_{uuid.uuid4().hex[:10]}",
                 sender_id=f"parent:{sender_nick}",
                 sender_name=sender_nick,
@@ -346,11 +353,11 @@ def run_dingtalk_agent_turn(
                 submission_mode="unknown",
                 needs_parent_confirm=True,
                 unclear_reason="需家长确认或签字的家校通知",
-                published_at=now,
-                expires_at=now + timedelta(days=7),
+                published_at=message_published_at or now,
+                expires_at=(message_published_at or now) + timedelta(days=7),
             )
             db.add(asg)
-            db.commit()
+            db.flush()
             existing_asgs.append(asg)
             executed.append(f"加入待办：{subj} · {content}")
         elif atype == "add_praise":
@@ -360,7 +367,7 @@ def run_dingtalk_agent_turn(
             subj = str(act.get("subject") or "综合").strip()[:16]
             teacher = str(act.get("teacher_name") or "任课老师").strip()[:24]
             title = str(act.get("title") or f"{subj}课堂表扬").strip()[:60]
-            if _is_duplicate_praise(praise_rows, title, content):
+            if conversation_id == "dingtalk_agent" and _is_duplicate_praise(praise_rows, title, content):
                 executed.append(f"已存在相同表扬记录，自动去重跳过：{title}")
                 continue
             rec = GrowthRecord(
@@ -371,20 +378,15 @@ def run_dingtalk_agent_turn(
                 title=title,
                 content=content,
                 evidence=f"钉钉同步 · {subj} · {teacher}",
-                verified=True,
+                topic_id="class_performance",
+                source_kind="dingtalk_class_group",
+                created_at=message_published_at or now,
+                verified=False,
                 deleted=False,
             )
             db.add(rec)
-            db.commit()
+            db.flush()
             praise_rows.append(rec)
-            write_learner_memory(
-                db,
-                family_id=family_id,
-                student_id=student.id,
-                kind="teacher_praise",
-                summary=f"{teacher}表扬{student.name}：{content}"[:200],
-                source_kind="dingtalk_agent",
-            )
             executed.append(f"记入教师表扬：{teacher} · {title}")
         elif atype == "start_dictation":
             utt = str(act.get("utterance") or user_text).strip()
@@ -416,14 +418,17 @@ def run_dingtalk_agent_turn(
             DingTalkBatchIn(
                 family_id=family_id,
                 student_id=student.id,
-                conversation_id="dingtalk_agent",
-                authorized_teachers={"dingtalk_agent": "综合"},
-                page_complete=True,
+                conversation_id=conversation_id,
+                authorized_teachers={"dingtalk_agent": teacher_subject},
+                page_complete=commit,
                 watermark_at=now,
                 messages=batch_msgs,
             ),
             now=now,
+            commit=False,
         )
+    if commit:
+        db.commit()
 
     title = str(plan.get("reply_title") or "芽米已处理").strip()
     md = str(plan.get("reply_markdown") or "").strip()

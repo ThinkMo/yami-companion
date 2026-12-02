@@ -89,6 +89,11 @@ def cmd_start(port: int = 8000, seed_demo: bool = False, with_dingtalk: bool = T
 
     py_str = str(py)
     env = os.environ.copy()
+    env["YAMI_DEMO_MODE"] = "true" if seed_demo else "false"
+    if seed_demo:
+        demo_dir = ROOT / ".yami_run"
+        demo_dir.mkdir(exist_ok=True)
+        env["YAMI_DATABASE_URL"] = f"sqlite:///{(demo_dir / 'demo.db').as_posix()}"
     local_bin = str(Path.home() / ".local" / "bin")
     env["PATH"] = f"{local_bin}{os.pathsep}{env.get('PATH', '')}"
 
@@ -109,9 +114,6 @@ def cmd_start(port: int = 8000, seed_demo: bool = False, with_dingtalk: bool = T
 
     # 3. Optional DingTalk Stream & dws Poller (only if configured / installed)
     if with_dingtalk:
-        has_dt_env = bool(env.get("DINGTALK_CLIENT_ID") and env.get("DINGTALK_CLIENT_SECRET"))
-        if has_dt_env:
-            spawn("yami-dingtalk-stream", [py_str, "-m", "backend.adapters.dingtalk_stream"])
         if shutil.which("dws", path=env["PATH"]):
             spawn("yami-dws-poller", [py_str, "-m", "backend.adapters.dws_poller", "--interval", "120"])
 
@@ -128,6 +130,9 @@ def cmd_start(port: int = 8000, seed_demo: bool = False, with_dingtalk: bool = T
                     print("==> Seeded demo family & assignments.")
             except Exception as exc:
                 print(f"==> Demo seed skipped: {exc}")
+
+        if with_dingtalk:
+            spawn("yami-dingtalk-stream", [py_str, "-m", "backend.adapters.dingtalk_stream"])
 
         lan_ip = get_lan_ip()
         print("\n" + "=" * 64)

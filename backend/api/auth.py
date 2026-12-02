@@ -8,14 +8,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.db import get_db
-from backend.models import Device, Family, GuardianUser, Student
+from backend.models import Device, Family, GuardianLoginSession, GuardianUser, Student
 from backend.services.auth import (
     get_current_family_id,
     get_current_guardian_claims,
     login_guardian,
     register_guardian,
 )
-from backend.services.identity import claim_pairing_code, revoke_device
+from backend.services.identity import claim_pairing_code, revoke_device, select_student
 
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
 
@@ -87,6 +87,15 @@ def api_login(payload: LoginRequest, db: Session = Depends(get_db)):
     }
 
 
+@router.post("/logout")
+def api_logout(claims: dict = Depends(get_current_guardian_claims), db: Session = Depends(get_db)):
+    sess = db.get(GuardianLoginSession, claims["token_digest"])
+    if sess is not None:
+        db.delete(sess)
+        db.commit()
+    return {"logged_out": True}
+
+
 @router.get("/me")
 def api_me(
     claims: dict = Depends(get_current_guardian_claims),
@@ -146,6 +155,27 @@ def api_authenticated_claim_device(
         "hardware_uid": device.hardware_uid,
         "family_id": device.family_id,
     }
+
+
+class ActiveStudentRequest(BaseModel):
+    student_id: str
+
+
+@router.post("/devices/{device_id}/active-student")
+def guardian_select_device_student(
+    device_id: str,
+    payload: ActiveStudentRequest,
+    family_id: str = Depends(get_current_family_id),
+    db: Session = Depends(get_db),
+):
+    device = db.get(Device, device_id)
+    if device is None or device.family_id != family_id or device.revoked:
+        raise HTTPException(status_code=404, detail="device_not_found")
+    try:
+        select_student(db, device=device, student_id=payload.student_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {"device_id": device.id, "student_id": device.active_student_id, "profile_epoch": device.profile_epoch}
 
 
 @router.post("/devices/{device_id}/revoke")

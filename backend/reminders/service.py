@@ -4,8 +4,14 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
 import uuid
+import json
+import re
+import urllib.request
+from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.models import Assignment, Family, ParentNotification, Reminder
@@ -24,10 +30,17 @@ def _as_utc(dt: datetime) -> datetime:
 
 def is_in_quiet_hours(family: Family, now: datetime) -> bool:
     """Check family local quiet hours (default Asia/Shanghai UTC+8, 20:30–07:00)."""
-    local = _as_utc(now).astimezone(UTC8)
+    try:
+        zone = ZoneInfo(family.timezone or "Asia/Shanghai")
+    except ZoneInfoNotFoundError:
+        zone = UTC8
+    local = _as_utc(now).astimezone(zone)
     start_minutes = family.quiet_start_hour * 60 + family.quiet_start_minute
     cur_minutes = local.hour * 60 + local.minute
-    return cur_minutes >= start_minutes or cur_minutes < 7 * 60
+    end_minutes = family.quiet_end_hour * 60 + family.quiet_end_minute
+    if start_minutes > end_minutes:
+        return cur_minutes >= start_minutes or cur_minutes < end_minutes
+    return start_minutes <= cur_minutes < end_minutes
 
 
 @dataclass(frozen=True)
@@ -209,59 +222,74 @@ def dispatch_parent_dingtalk_alert(
     family = db.get(Family, family_id)
     if family is None:
         raise ValueError("family_not_found")
-    if not family.dingtalk_webhook_url:
-        status = "no_webhook"
-    elif is_in_quiet_hours(family, now):
-        status = "deferred_quiet"
-    else:
-        url = family.dingtalk_webhook_url.strip()
-        # Real DingTalk webhook access_token is 64 hex chars; shorter tokens are offline unit-test mocks
-        import re as _re
-
-        tok_m = _re.search(r"access_token=([0-9a-fA-F]{40,})", url)
-        is_real_dingtalk_webhook = bool(url.startswith("https://oapi.dingtalk.com/robot/send") and tok_m)
-        if not is_real_dingtalk_webhook:
-            status = "sent"
-        else:
-            import json
-            import urllib.request
-
-            body = json.dumps(
-                {
-                    "msgtype": "markdown",
-                    "markdown": {
-                        "title": "芽米家庭提醒",
-                        "text": f"### 芽米家庭提醒\n\n{summary}",
-                    },
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-            try:
-                req = urllib.request.Request(
-                    url,
-                    data=body,
-                    headers={"Content-Type": "application/json; charset=utf-8"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=8) as resp:
-                    res_data = json.loads(resp.read().decode("utf-8"))
-                if int(res_data.get("errcode", -1)) == 0:
-                    status = "sent"
-                else:
-                    status = f"failed:{res_data.get('errmsg', 'dingtalk_err')}"[:32]
-            except Exception as exc:
-                status = f"failed:{type(exc).__name__}"[:32]
-
     notif = ParentNotification(
         id=f"pnot_{uuid.uuid4().hex[:12]}",
         event_key=event_key,
         family_id=family_id,
         kind=kind,
         summary=summary,
-        status=status,
+        status="pending",
         created_at=now,
     )
     db.add(notif)
-    db.commit()
-    db.refresh(notif)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(select(ParentNotification).where(ParentNotification.event_key == event_key))
+        if existing is None:
+            raise
+        return existing
+    _deliver_notification(db, notif, family, now)
     return notif
+
+
+def _valid_webhook(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        tokens = parse_qs(parsed.query).get("access_token", [])
+        return (parsed.scheme == "https" and parsed.netloc == "oapi.dingtalk.com"
+                and parsed.path == "/robot/send" and len(tokens) == 1
+                and re.fullmatch(r"[0-9a-fA-F]{64}", tokens[0]) is not None)
+    except ValueError:
+        return False
+
+
+def _deliver_notification(db: Session, row: ParentNotification, family: Family, now: datetime):
+    url = (family.dingtalk_webhook_url or "").strip()
+    if not url:
+        row.status = "no_webhook"
+    elif not _valid_webhook(url):
+        row.status = "invalid_webhook"
+    elif is_in_quiet_hours(family, now):
+        row.status = "deferred_quiet"
+    else:
+        claimed = db.execute(update(ParentNotification).where(
+            ParentNotification.id == row.id,
+            ParentNotification.status.in_(("pending", "deferred_quiet")),
+        ).values(status="sending")).rowcount
+        db.commit()
+        if not claimed:
+            db.refresh(row)
+            return
+        body = {"msgtype": "markdown", "markdown": {"title": "芽米家庭提醒", "text": row.summary}}
+        req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type":"application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=8) as response:
+                receipt = json.load(response)
+            row.status = "sent" if str(receipt.get("errcode")) == "0" else "failed:dingtalk_receipt"
+        except Exception as exc:
+            row.status = f"failed:{type(exc).__name__}"[:32]
+    db.commit()
+
+
+def deliver_deferred_notifications(db: Session, *, now: datetime) -> int:
+    rows = db.scalars(select(ParentNotification).where(
+        ParentNotification.status.in_(("pending", "deferred_quiet")))).all()
+    delivered = 0
+    for row in rows:
+        family = db.get(Family, row.family_id)
+        if family and not is_in_quiet_hours(family, now):
+            _deliver_notification(db, row, family, now)
+            delivered += int(row.status == "sent")
+    return delivered

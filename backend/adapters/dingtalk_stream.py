@@ -3,18 +3,16 @@
 Usage:
     .venv/bin/python -m backend.adapters.dingtalk_stream
 
-Supports:
-  1. Pure text messages (group @bot or DM) -> /v1/dingtalk/bot/callback
-  2. Picture messages (DM blackboard photo) -> download via DingTalk OpenAPI -> /v1/sync/dingtalk/parse-image (Vision OCR)
-  3. RichText messages (group @bot + photo, or DM photo + caption) -> download image(s) -> /v1/sync/dingtalk/parse-image
+Class-group messages are imported for the configured student and teacher.
+Direct messages from configured guardian IDs can issue family commands.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import time
-import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Optional
@@ -22,8 +20,12 @@ from typing import Optional
 import dingtalk_stream
 from dingtalk_stream import AckMessage, ChatbotHandler, ChatbotMessage, Credential, DingTalkStreamClient
 
+from sqlalchemy import select
+
+from backend.agent.dingtalk_agent import run_dingtalk_agent_turn
+from backend.api.main import handle_guardian_dingtalk_message, import_dingtalk_image
 from backend.db import SessionLocal
-from backend.models import Family
+from backend.models import DingTalkClassGroup, Family, Student
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [YAMI_DINGTALK] %(levelname)s %(message)s")
 logger = logging.getLogger("yami.dingtalk_stream")
@@ -69,13 +71,14 @@ class YamiDingTalkBotHandler(ChatbotHandler):
         family_id: str,
         client_id: str,
         client_secret: str,
-        backend_url: str = "http://127.0.0.1:8000",
     ):
         super().__init__()
         self.family_id = family_id
         self.client_id = client_id
         self.client_secret = client_secret
-        self.backend_url = backend_url.rstrip("/")
+        self.guardian_ids = {
+            value.strip() for value in os.environ.get("YAMI_DINGTALK_GUARDIAN_IDS", "").split(",") if value.strip()
+        }
         self._token: str = ""
         self._token_exp: float = 0.0
 
@@ -139,80 +142,58 @@ class YamiDingTalkBotHandler(ChatbotHandler):
 
         return download_codes, " ".join(t for t in texts if t).strip()
 
-    async def process(self, callback: dingtalk_stream.CallbackMessage):
+    def _process_sync(self, callback: dingtalk_stream.CallbackMessage):
         raw_data = callback.data or {}
         incoming = ChatbotMessage.from_dict(raw_data)
         sender = incoming.sender_nick or "家长"
         conv_id = incoming.conversation_id or ""
         robot_code = raw_data.get("robotCode") or self.client_id
-        msgtype = raw_data.get("msgtype") or "text"
         download_codes, text = self._extract_images_and_text(raw_data, incoming)
 
-        logger.info(
-            "RX DingTalk | type=%s sender=%s conv_id=%s imgs=%d text=%s",
-            msgtype, sender, conv_id, len(download_codes), text,
-        )
+        sender_ids = {str(raw_data.get(key) or "") for key in ("senderId", "senderStaffId")} - {""}
+        personal = str(raw_data.get("conversationType")) == "1"
 
-        # Auto-record real OpenConversationId into Family if not set yet
-        if conv_id:
-            db = SessionLocal()
-            try:
-                fam = db.get(Family, self.family_id)
-                if fam and not fam.dingtalk_class_group_id:
-                    fam.dingtalk_class_group_id = conv_id
-                    db.commit()
-            except Exception:
-                pass
-            finally:
-                db.close()
-
-        # Case A: Contains blackboard/homework photo(s) -> Vision OCR + ingest!
-        if download_codes:
-            try:
-                img_bytes, mime = self._download_dingtalk_image(download_codes[0], robot_code)
-                qs = urllib.parse.urlencode({
-                    "family_id": self.family_id,
-                    "sender_name": f"{sender}图片转发",
-                    "caption": text,
-                })
-                req = urllib.request.Request(
-                    f"{self.backend_url}/v1/sync/dingtalk/parse-image?{qs}",
-                    data=img_bytes,
-                    headers={"Content-Type": mime, "X-Family-Id": self.family_id},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=35) as resp:
-                    ocr_res = json.loads(resp.read().decode("utf-8"))
-                if ocr_res.get("msgtype") == "markdown" and isinstance(ocr_res.get("markdown"), dict):
-                    md = ocr_res["markdown"]
-                    self.reply_markdown(md.get("title", "作业图片识别成功"), md.get("text", ""), incoming)
-                else:
-                    self.reply_text("收到图片啦，已交给芽米处理。", incoming)
-            except Exception as exc:
-                logger.exception("Image homework OCR failed: %s", exc)
-                self.reply_text(f"识别作业图片时出错：{exc}", incoming)
-            return AckMessage.STATUS_OK, "OK"
-
-        # Case B: Text message -> forward to /v1/dingtalk/bot/callback
-        payload = {
-            "family_id": self.family_id,
-            "senderNick": sender,
-            "conversationId": conv_id,
-            "text": {"content": text},
-        }
         try:
-            req = urllib.request.Request(
-                f"{self.backend_url}/v1/dingtalk/bot/callback",
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json", "X-Family-Id": self.family_id},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:
-            logger.exception("Failed forwarding DingTalk message to Yami backend: %s", exc)
-            self.reply_text(f"芽米后端暂时连接失败：{exc}", incoming)
-            return AckMessage.STATUS_OK, "backend_error"
+            with SessionLocal() as db:
+                if personal and sender_ids & self.guardian_ids:
+                    if download_codes:
+                        img_bytes, mime = self._download_dingtalk_image(download_codes[0], robot_code)
+                        data = import_dingtalk_image(db, self.family_id, img_bytes, mime, None, sender, text)
+                    else:
+                        data = handle_guardian_dingtalk_message(db, self.family_id, {
+                            "senderNick": sender, "conversationId": conv_id, "text": {"content": text},
+                        })
+                elif conv_id and not personal:
+                    groups = list(db.scalars(select(DingTalkClassGroup).where(
+                        DingTalkClassGroup.family_id == self.family_id,
+                        DingTalkClassGroup.conversation_id == conv_id,
+                    )))
+                    matched = False
+                    for group in groups:
+                        subject = next((group.teachers[uid] for uid in sorted(sender_ids) if uid in group.teachers), None)
+                        if not subject:
+                            continue
+                        student = db.get(Student, group.student_id)
+                        if student is None or student.family_id != self.family_id:
+                            continue
+                        matched = True
+                        img_bytes, mime = self._download_dingtalk_image(download_codes[0], robot_code) if download_codes else (None, "image/jpeg")
+                        result = run_dingtalk_agent_turn(
+                            db, family_id=self.family_id, student=student, user_text=text, sender_nick=sender,
+                            image_bytes=img_bytes, mime_type=mime, import_only=True,
+                            conversation_id=conv_id, teacher_subject=subject,
+                        )
+                        if result is None:
+                            logger.warning("DingTalk class import could not parse the message")
+                    # Class imports are silent to avoid publishing student records into the class group.
+                    return AckMessage.STATUS_OK, "imported" if matched else "ignored"
+                else:
+                    return AckMessage.STATUS_OK, "ignored"
+        except Exception:
+            logger.exception("DingTalk message handling failed")
+            if personal and sender_ids & self.guardian_ids:
+                self.reply_text("芽米暂时无法处理这条消息，请稍后重试。", incoming)
+            return AckMessage.STATUS_OK, "processing_error"
 
         if data.get("msgtype") == "markdown" and isinstance(data.get("markdown"), dict):
             md = data["markdown"]
@@ -222,16 +203,22 @@ class YamiDingTalkBotHandler(ChatbotHandler):
             self.reply_text(reply_txt, incoming)
         return AckMessage.STATUS_OK, "OK"
 
+    async def process(self, callback: dingtalk_stream.CallbackMessage):
+        return await asyncio.to_thread(self._process_sync, callback)
+
 
 def main() -> None:
-    family_id, client_id, client_secret = _resolve_credentials()
-    backend_url = os.environ.get("YAMI_BACKEND_URL", "http://127.0.0.1:8000")
-    logger.info("Starting DingTalk Stream client | family=%s client_id=%s backend=%s", family_id, client_id, backend_url)
+    try:
+        family_id, client_id, client_secret = _resolve_credentials()
+    except RuntimeError as exc:
+        logger.info("DingTalk Stream skipped: %s", exc)
+        return
+    logger.info("Starting DingTalk Stream client for family %s", family_id)
     credential = Credential(client_id, client_secret)
     client = DingTalkStreamClient(credential)
     client.register_callback_handler(
         ChatbotMessage.TOPIC,
-        YamiDingTalkBotHandler(family_id, client_id, client_secret, backend_url),
+        YamiDingTalkBotHandler(family_id, client_id, client_secret),
     )
     client.start_forever()
 

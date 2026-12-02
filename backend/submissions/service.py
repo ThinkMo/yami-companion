@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import secrets
 from typing import Literal, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from backend.models import Assignment, Device, Student, SubmissionEvidence, SubmissionPromptLog
@@ -119,6 +119,8 @@ def record_submission_evidence(
     assignment_id: str,
     status: Literal["child_said_done", "photo", "needs_parent", "not_yet", "parent_confirmed"],
     photo_object_key: Optional[str] = None,
+    photo_data: Optional[bytes] = None,
+    photo_mime: str = "image/jpeg",
     now: Optional[datetime] = None,
 ) -> tuple[SubmissionEvidence, str]:
     """
@@ -129,6 +131,22 @@ def record_submission_evidence(
     asg = db.get(Assignment, assignment_id)
     if asg is None or asg.family_id != family_id or asg.student_id != student_id:
         raise PermissionError("assignment_outside_student_scope")
+    if photo_data is not None:
+        if status != "photo" or len(photo_data) > MAX_PHOTO_BYTES:
+            raise ValueError("invalid_photo_payload")
+        if photo_mime == "image/png" and photo_data.startswith(b"\x89PNG\r\n\x1a\n"):
+            extension = "png"
+        elif photo_mime == "image/jpeg" and photo_data.startswith(b"\xff\xd8\xff"):
+            extension = "jpg"
+        else:
+            raise ValueError("invalid_photo_format")
+        # Serialize against consent withdrawal, including on SQLite.
+        locked = db.execute(update(Student).where(
+            Student.id == student_id, Student.family_id == family_id, Student.camera_consent.is_(True)
+        ).values(camera_consent=True))
+        if not locked.rowcount:
+            raise PermissionError("camera_consent_required")
+        photo_object_key = f"capture/{secrets.token_hex(16)}.{extension}"
     if status == "photo" and not photo_object_key:
         raise ValueError("photo_object_key_required")
 
@@ -138,6 +156,7 @@ def record_submission_evidence(
         student_id=student_id,
         status=status,
         source_rank=SUBMISSION_SOURCE_RANK[status],
+        photo_data=photo_data,
         photo_object_key=photo_object_key,
         photo_expires_at=(now + timedelta(days=7)) if status == "photo" else None,
         created_at=now,

@@ -8,6 +8,8 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    JSON,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -29,6 +31,8 @@ class Family(Base):
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Shanghai")
     quiet_start_hour: Mapped[int] = mapped_column(Integer, default=20)
     quiet_start_minute: Mapped[int] = mapped_column(Integer, default=30)
+    quiet_end_hour: Mapped[int] = mapped_column(Integer, default=7)
+    quiet_end_minute: Mapped[int] = mapped_column(Integer, default=0)
     dingtalk_webhook_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     dingtalk_app_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     dingtalk_app_secret: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
@@ -56,6 +60,14 @@ class GuardianUser(Base):
     family: Mapped[Family] = relationship(back_populates="guardians")
 
 
+class GuardianLoginSession(Base):
+    __tablename__ = "guardian_login_sessions"
+
+    token_digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("guardian_users.id", ondelete="CASCADE"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class Student(Base):
     __tablename__ = "students"
 
@@ -63,7 +75,7 @@ class Student(Base):
     family_id: Mapped[str] = mapped_column(ForeignKey("families.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(64), nullable=False)
     grade: Mapped[int] = mapped_column(Integer, default=3)
-    textbook_version: Mapped[str] = mapped_column(String(64), default="人教版")
+    textbook_version: Mapped[str] = mapped_column(Text, default="人教版")
     graphiti_group_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     voiceprint_consent: Mapped[bool] = mapped_column(Boolean, default=False)
     camera_consent: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -89,6 +101,8 @@ class Device(Base):
     has_camera: Mapped[bool] = mapped_column(Boolean, default=False)
     mic_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     firmware_version: Mapped[str] = mapped_column(String(32), default="0.1.0")
+    profile_seen_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    profile_seen_student_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     desk_check_seq: Mapped[int] = mapped_column(Integer, default=0)
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
@@ -117,6 +131,27 @@ class DeviceSession(Base):
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class DingTalkClassGroup(Base):
+    __tablename__ = "dingtalk_class_groups"
+
+    family_id: Mapped[str] = mapped_column(ForeignKey("families.id", ondelete="CASCADE"), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    student_id: Mapped[str] = mapped_column(ForeignKey("students.id", ondelete="CASCADE"), nullable=False)
+    teachers: Mapped[dict] = mapped_column(JSON, default=dict)
+    student_rules: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class DingTalkImport(Base):
+    __tablename__ = "dingtalk_imports"
+
+    family_id: Mapped[str] = mapped_column(ForeignKey("families.id", ondelete="CASCADE"), primary_key=True)
+    student_id: Mapped[str] = mapped_column(ForeignKey("students.id", ondelete="CASCADE"), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    message_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    # Retain the raw payload only until the parser successfully processes it.
+    pending_message: Mapped[Optional[dict]] = mapped_column(JSON(none_as_null=True), nullable=True)
 
 
 class DingTalkSyncState(Base):
@@ -162,6 +197,8 @@ class Assignment(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
+    completion_rewarded: Mapped[bool] = mapped_column(Boolean, default=False)
+
     revisions: Mapped[list[AssignmentRevision]] = relationship(back_populates="assignment", cascade="all, delete-orphan")
     submissions: Mapped[list[SubmissionEvidence]] = relationship(back_populates="assignment", cascade="all, delete-orphan")
 
@@ -190,6 +227,7 @@ class SubmissionEvidence(Base):
     student_id: Mapped[str] = mapped_column(ForeignKey("students.id", ondelete="CASCADE"), index=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False)  # child_said_done | photo | needs_parent | not_yet | parent_confirmed
     source_rank: Mapped[int] = mapped_column(Integer, nullable=False)  # parent_confirmed=30, photo=20, child/not_yet/needs_parent=10
+    photo_data: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True, deferred=True)
     photo_object_key: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
     photo_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -244,6 +282,7 @@ class ReviewItem(Base):
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     opened_yesterday_hint: Mapped[bool] = mapped_column(Boolean, default=False)
     status: Mapped[str] = mapped_column(String(32), default="scheduled")  # scheduled | independent_pass | hinted_pass | pending_verify | skipped | expired
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -360,6 +399,10 @@ class DictationSession(Base):
     status: Mapped[str] = mapped_column(String(32), default="ready")  # ready | in_progress | self_check | completed
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
+    delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    received_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
     words: Mapped[list[DictationWord]] = relationship(back_populates="session", cascade="all, delete-orphan", order_by="DictationWord.order_index")
 
 
@@ -469,3 +512,23 @@ class CustomTask(Base):
     streak_days: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class DailyHomeworkArchive(Base):
+    """Counts kept after short-lived assignment details are removed."""
+    __tablename__ = "daily_homework_archive"
+
+    student_id: Mapped[str] = mapped_column(ForeignKey("students.id", ondelete="CASCADE"), primary_key=True)
+    study_day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    completed: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class TaskCheckin(Base):
+    """Previous state allows undoing today's check-in, including for legacy tasks."""
+    __tablename__ = "task_checkins"
+
+    task_id: Mapped[str] = mapped_column(ForeignKey("custom_tasks.id", ondelete="CASCADE"), primary_key=True)
+    study_day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    previous_date: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
+    previous_streak: Mapped[int] = mapped_column(Integer, default=0)

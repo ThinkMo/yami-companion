@@ -18,6 +18,8 @@ from backend.adapters.llm_gateway import (
 from backend.agent.skill_loader import SkillRegistry
 from backend.config import settings
 from backend.learning.dictation import (
+    skill_enabled,
+    voice_self_check,
     get_active_dictation,
     handle_dictation_voice_command,
     start_dictation_from_request,
@@ -36,7 +38,7 @@ from backend.rewards.pet_service import (
     recall_pet,
     upgrade_pet_habitat,
 )
-from backend.services.assignments import get_student_assignments, route_voice_assignment_query
+from backend.services.assignments import get_student_assignments, route_voice_assignment_query, set_assignment_completed
 from backend.services.desk_check import get_latest_desk_check, queue_desk_check
 from backend.services.wellbeing import detect_and_record_emotion
 from backend.submissions.service import record_submission_evidence
@@ -330,7 +332,6 @@ class YamiAgentHarness:
         self.metrics = PromptCacheMetrics()
         self.success_turns: int = 0
         self.fallback_turns: int = 0
-        self._histories: dict[tuple[str, str], list[dict[str, str]]] = {}
 
     def _load_db_history(self, db: Session, family_id: str, student_id: str, limit: int = 8) -> tuple[list[dict[str, str]], Optional[str]]:
         """Load the last N persistent conversation turns from DB so Yami remembers prior sentences across restarts."""
@@ -366,7 +367,6 @@ class YamiAgentHarness:
         user_text: str,
         assistant_text: str,
     ) -> None:
-        self._append_history(family_id, student_id, user_text, assistant_text)
         try:
             db.add(
                 ConversationTurn(
@@ -380,17 +380,6 @@ class YamiAgentHarness:
             db.commit()
         except Exception:
             db.rollback()
-
-    def _get_history(self, family_id: str, student_id: str) -> list[dict[str, str]]:
-        return self._histories.setdefault((family_id, student_id), [])
-
-    def _append_history(self, family_id: str, student_id: str, user_text: str, assistant_text: str) -> None:
-        hist = self._get_history(family_id, student_id)
-        hist.append({"role": "user", "content": user_text})
-        hist.append({"role": "assistant", "content": assistant_text})
-        # Keep bounded append-only window (last 6 turns = 12 messages)
-        if len(hist) > 12:
-            del hist[:-12]
 
     def _switch_active_student(
         self,
@@ -423,11 +412,12 @@ class YamiAgentHarness:
         if target is None:
             target = rows[0]
 
-        devs = list(db.scalars(select(Device).where(Device.family_id == family_id)))
-        for d in devs:
-            d.active_student_id = target.id
-            d.profile_epoch = (d.profile_epoch or 1) + 1
-        db.commit()
+        device_id = db.info.get("active_device_id")
+        device = db.get(Device, device_id) if device_id else None
+        if device is None or device.family_id != family_id or device.revoked:
+            return None
+        from backend.services.identity import select_student
+        select_student(db, device=device, student_id=target.id)
         return target
 
     def _detect_voice_student_switch(
@@ -489,8 +479,17 @@ class YamiAgentHarness:
                     "error": "camera_consent_required",
                     "message": "摄像头授权尚未开启，请先在家长端设置中打开摄像头授权。",
                 }
-            seq = queue_desk_check("mosaico-yami-s31")
-            latest = get_latest_desk_check(student_id)
+            active_dev_id = db.info.get("active_device_id")
+            dev = db.get(Device, active_dev_id) if active_dev_id else None
+            if dev is None or dev.family_id != family_id:
+                dev = db.scalar(
+                    select(Device)
+                    .where(Device.family_id == family_id, Device.revoked.is_(False))
+                    .order_by(Device.updated_at.desc())
+                )
+            hw_uid = dev.hardware_uid if dev is not None else "mosaico-yami-s31"
+            seq = queue_desk_check(db, hw_uid)
+            latest = get_latest_desk_check(db, student_id)
             return {
                 "allowed": True,
                 "queued_seq": seq,
@@ -504,7 +503,7 @@ class YamiAgentHarness:
 
         if name == "get_today_assignments":
             subject = (arguments.get("subject") or "").strip() or None
-            data = get_student_assignments(db, family_id=family_id, student_id=student_id, subject=subject)
+            data = get_student_assignments(db, family_id=family_id, student_id=student_id, subject=subject, today_only=True)
             return {
                 "student_name": data.student_name,
                 "stale_warning": data.stale_warning,
@@ -520,6 +519,8 @@ class YamiAgentHarness:
                 ],
             }
 
+        if name in ("start_curriculum_dictation", "control_dictation") and not skill_enabled(db, student_id, "voice-dictation"):
+            return {"allowed": False, "message": "家长已暂停听写技能。"}
         if name == "start_curriculum_dictation":
             req_text = str(arguments.get("utterance") or "")
             sess, spoken = start_dictation_from_request(
@@ -581,7 +582,7 @@ class YamiAgentHarness:
                     .where(
                         ReviewItem.family_id == family_id,
                         ReviewItem.student_id == student_id,
-                        ReviewItem.status == "pending",
+                        ReviewItem.status.in_(("scheduled", "pending")),
                     )
                     .limit(6)
                 )
@@ -593,25 +594,14 @@ class YamiAgentHarness:
 
         if name == "mark_assignment_completed":
             subject = str(arguments.get("subject") or "").strip()
-            asg = db.scalar(
-                select(Assignment).where(
-                    Assignment.family_id == family_id,
-                    Assignment.student_id == student_id,
-                    Assignment.subject == subject,
-                )
-            )
+            today = get_student_assignments(db, family_id=family_id, student_id=student_id, subject=subject, today_only=True)
+            target = next((a for a in today.assignments if not a.completed), next(iter(today.assignments), None))
+            asg = db.get(Assignment, target.id) if target else None
             if asg is None:
                 return {"found": False, "message": f"没有找到今天的{subject}作业"}
-            asg.completed = True
+            coin_reward = set_assignment_completed(db, asg, True, datetime.now(timezone.utc))
             db.commit()
-            coin_reward = TASK_COIN_REWARDS["homework_complete"]
-            pet = grant_pet_coins(
-                db,
-                family_id=family_id,
-                student_id=student_id,
-                amount=coin_reward,
-                reason=f"完成今日{subject}作业",
-            )
+            pet = get_or_create_pet(db, family_id=family_id, student_id=student_id)
             return {
                 "found": True,
                 "subject": subject,
@@ -625,13 +615,9 @@ class YamiAgentHarness:
             status = str(arguments.get("status") or "child_said_done").strip()
             if status not in ("child_said_done", "needs_parent"):
                 status = "child_said_done"
-            asg = db.scalar(
-                select(Assignment).where(
-                    Assignment.family_id == family_id,
-                    Assignment.student_id == student_id,
-                    Assignment.subject == subject,
-                )
-            )
+            today = get_student_assignments(db, family_id=family_id, student_id=student_id, subject=subject, today_only=True)
+            target = next((a for a in today.assignments if a.submission_mode != "none"), None)
+            asg = db.get(Assignment, target.id) if target else None
             if asg is None:
                 return {"found": False, "message": f"没有找到今天的{subject}作业"}
             _, resolved = record_submission_evidence(
@@ -875,6 +861,12 @@ class YamiAgentHarness:
                 safety_blocked=True,
             )
 
+        checked = voice_self_check(db, student_id, utterance)
+        if checked:
+            self._save_turn(db, family_id=family_id, student_id=student_id, skill_name="voice-dictation",
+                            user_text=utterance, assistant_text=checked)
+            return AgentTurnResult(intent="dictation_self_check", spoken_text=checked, screen_title="核对错词",
+                                   provider="local", model="local", skill_name="voice-dictation")
         active_dict = get_active_dictation(db, student_id=student_id)
         db_history, last_skill = self._load_db_history(db, family_id, student_id, limit=8)
         active_skill = self.skills.route(
@@ -892,9 +884,8 @@ class YamiAgentHarness:
                 )
             )
             if sk_cfg is not None and not sk_cfg.enabled:
-                fallback_sk = self.skills.get("chat-companion")
-                if fallback_sk is not None:
-                    active_skill = fallback_sk
+                return AgentTurnResult(intent="skill_paused", spoken_text="家长已暂停这项技能。",
+                                       screen_title="技能已暂停", provider="local", model="local", skill_name="paused")
             elif sk_cfg is not None:
                 sk_cfg.invocation_count = int(sk_cfg.invocation_count or 0) + 1
                 sk_cfg.last_used_at = datetime.now(timezone.utc)
@@ -1035,7 +1026,7 @@ class YamiAgentHarness:
         today_summary = ""
         if active_skill.name == "homework-companion":
             try:
-                asg_data = get_student_assignments(db, family_id=family_id, student_id=student_id)
+                asg_data = get_student_assignments(db, family_id=family_id, student_id=student_id, today_only=True)
                 if asg_data.assignments:
                     brief = [
                         f"{a.subject}({a.page_ref or ''}{a.content}, {'已写完' if a.completed else '未写完'}, 提交:{a.submission_status})"
@@ -1063,7 +1054,7 @@ class YamiAgentHarness:
             provider="doubao_seed",
             model=settings.ark_seed_model,
             static_topic_context=skill_context,
-            session_history=db_history or list(self._get_history(family_id, student_id)),
+            session_history=db_history,
             dynamic_time_iso=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
             recalled_memories=recalled,
             step_state=f"当前学生：{stu_name}（{stu.grade if stu else 4}年级，{stu.textbook_version if stu else '人教版'}）{today_summary}",
@@ -1238,6 +1229,14 @@ class YamiAgentHarness:
             yield safety_in.replacement_text
             return
 
+        if any(k in utterance for k in ("错词", "全部正确", "全对", "都写对了")):
+            checked = voice_self_check(db, student_id, utterance)
+            if checked:
+                self._save_turn(db, family_id=family_id, student_id=student_id, skill_name="voice-dictation",
+                                user_text=utterance, assistant_text=checked)
+                yield checked
+                return
+
         # Fast deterministic paths for dictation, homework queries, and voice self-reporting
         if "听写" in utterance or get_active_dictation(db, student_id=student_id) is not None:
             turn = self.run_turn(db, family_id=family_id, student_id=student_id, utterance=utterance)
@@ -1279,7 +1278,7 @@ class YamiAgentHarness:
             active_skill.name == "pet-companion-house"
             or any(k in utterance for k in ("切换", "换人", "换个小朋友", "写完了", "做完了", "以后有", "记住"))
         )
-        if needs_tools or not settings.ark_api_key or not settings.ark_seed_model:
+        if needs_tools or not skill_enabled(db, student_id, active_skill.name) or not settings.ark_api_key or not settings.ark_seed_model:
             turn = self.run_turn(db, family_id=family_id, student_id=student_id, utterance=utterance)
             for seg in re.split(r"(?<=[。！？；])", turn.spoken_text):
                 if seg.strip():
@@ -1301,7 +1300,7 @@ class YamiAgentHarness:
             provider="doubao_seed",
             model=settings.ark_seed_model,
             static_topic_context=f"{STATIC_COMPANION_RULES}\n\n[当前激活技能: {active_skill.name}]\n{active_skill.body}",
-            session_history=db_history or list(self._get_history(family_id, student_id)),
+            session_history=db_history,
             dynamic_time_iso=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
             recalled_memories=[m.summary for m in memories[:3]],
             step_state=f"当前学生：{stu_name}（{stu.grade if stu else 4}年级，{stu.textbook_version if stu else '人教版'}）",

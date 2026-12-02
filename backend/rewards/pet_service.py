@@ -105,6 +105,11 @@ def _match_breed(raw: str) -> Optional[str]:
     text = (raw or "").strip().lower()
     if not text:
         return None
+    if text in PET_BREEDS:
+        return text
+    for key, breed in PET_BREEDS.items():
+        if breed["breed_cn"] in text:
+            return key
     mapping = [
         ("nebula_dragon", ("星云小龙", "星宝", "nebula", "小龙", "恐龙宝宝", "dragon")),
         ("cloud_puff",    ("棉花糖", "云朵", "绵绵", "cloud", "puff")),
@@ -260,6 +265,7 @@ def get_or_create_pet(
     family_id: str,
     student_id: str,
     now: Optional[datetime] = None,
+    commit: bool = True,
 ) -> PetProfile:
     cur_now = _ensure_utc(now, datetime.now(timezone.utc))
     stu = db.get(Student, student_id)
@@ -287,7 +293,10 @@ def get_or_create_pet(
             last_event_text="星宝正扑闪着小翅膀在屋里巡游探险呢！",
         )
         db.add(pet)
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
         db.refresh(pet)
         return pet
 
@@ -305,7 +314,10 @@ def get_or_create_pet(
         migrated = True
 
     if _apply_time_decay(pet, cur_now) or migrated:
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
         db.refresh(pet)
     return pet
 
@@ -407,17 +419,14 @@ def adopt_pet(
             "message": "可以领养9只超萌的动态伙伴：星云小龙、棉花糖云、麻薯灵狐、泡芙水豚、宇航企鹅、呆萌恐龙、雷电机甲、极光星龙、樱花灵狐，你想领养哪一只呀？",
         }
     meta = PET_BREEDS[matched]
+    same_breed = pet.breed == matched
     pet.adopted = True
     pet.species = meta["species"]
     pet.breed = matched
     pet.pet_name = (nickname or "").strip()[:16] or meta["default_name"]
-    pet.is_runaway = False
-    pet.hunger = 88
-    pet.happiness = 94
-    pet.last_action_kind = "idle"
-    pet.last_care_at = cur_now
-    pet.last_decay_at = cur_now
-    pet.last_event_text = f"成功领养了{meta['breed_cn']}「{pet.pet_name}」！"
+    if not same_breed and not pet.is_runaway:
+        pet.last_action_kind = "idle"
+    pet.last_event_text = f"伙伴档案已保存：{meta['breed_cn']}「{pet.pet_name}」"
     db.commit()
     db.refresh(pet)
     return {

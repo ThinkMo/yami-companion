@@ -272,8 +272,9 @@ def complete_assignment_with_checks(
     if asg is None:
         raise ValueError("assignment_not_found")
 
-    asg.completed = True
-    asg.completed_at = now
+    from backend.services.assignments import set_assignment_completed
+
+    set_assignment_completed(db, asg, True, now)
     sess.checks_csv = ",".join(sorted(set(valid_checks)))
     sess.stage = "done"
 
@@ -388,6 +389,8 @@ def submit_review_attempt(
         unlock_card = prob.method_card_id
         verified = True
 
+    if item.status in ("independent_pass", "hinted_pass"):
+        item.completed_at = now
     db.add(
         LearningEvent(
             id=f"ev_{uuid.uuid4().hex[:12]}",

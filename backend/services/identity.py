@@ -5,7 +5,7 @@ import secrets
 from typing import Optional
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from backend.config import settings
@@ -42,6 +42,8 @@ def issue_pairing_code(
         )
         db.add(device)
         db.flush()
+    elif device.family_id and device.device_token and not device.revoked:
+        raise ValueError("device_already_paired")
     else:
         device.has_camera = has_camera
         device.firmware_version = firmware_version
@@ -84,13 +86,19 @@ def claim_pairing_code(
     if device is None:
         raise ValueError("device_not_found")
 
+    claimed = db.execute(update(Device).where(
+        Device.id == device.id,
+        (Device.family_id.is_(None) | Device.device_token.is_(None) | Device.revoked.is_(True)),
+    ).values(
+        family_id=family.id, device_token=f"dtok_{secrets.token_urlsafe(24)}",
+        auth_version=Device.auth_version + 1, profile_epoch=Device.profile_epoch + 1,
+        active_student_id=None, revoked=False, profile_seen_at=None, profile_seen_student_id=None,
+    ))
+    if not claimed.rowcount:
+        db.rollback()
+        raise ValueError("device_already_paired")
     pairing.consumed_at = now
-    device.family_id = family.id
-    device.device_token = f"dtok_{secrets.token_urlsafe(24)}"
-    device.auth_version += 1
-    device.profile_epoch += 1
-    device.active_student_id = None
-    device.revoked = False
+    db.execute(delete(PairingCode).where(PairingCode.device_id == device.id, PairingCode.code != code))
     db.commit()
     db.refresh(device)
     return device
