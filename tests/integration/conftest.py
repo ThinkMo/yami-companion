@@ -68,11 +68,13 @@ def db_session():
 
 
 @pytest.fixture()
-def client(db_session):
+def client(db_session, monkeypatch):
+    from backend.config import settings
+    monkeypatch.setattr(settings, "demo_mode", True)
     def _override_get_db():
         yield db_session
 
     app.dependency_overrides[get_db] = _override_get_db
-    with TestClient(app) as c:
+    with TestClient(app, headers={"X-Family-Id": "fam_a"}) as c:
         yield c
     app.dependency_overrides.clear()

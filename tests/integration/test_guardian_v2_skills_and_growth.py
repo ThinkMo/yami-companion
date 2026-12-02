@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 from backend.agent.harness import YamiAgentHarness
 
 
@@ -68,7 +71,7 @@ def test_guardian_v2_today_stages_growth_analytics_emotion_and_skill_lifecycle(c
     db_session.commit()
     conv_all = client.get("/v1/guardian/students/stu_he/conversations", headers=headers)
     assert conv_all.status_code == 200 and len(conv_all.json()) >= 1
-    first_day = str(conv_all.json()[0]["created_at"])[:10]
+    first_day = datetime.fromisoformat(conv_all.json()[0]["created_at"].replace("Z", "+00:00")).astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
     conv_hit = client.get(f"/v1/guardian/students/stu_he/conversations?day={first_day}", headers=headers)
     assert conv_hit.status_code == 200 and len(conv_hit.json()) >= 1
     conv_miss = client.get("/v1/guardian/students/stu_he/conversations?day=2020-01-01", headers=headers)
@@ -206,17 +209,18 @@ def test_guardian_v2_today_stages_growth_analytics_emotion_and_skill_lifecycle(c
     assert 'id="conv-date-filter"' in html
     assert 'id="set-dt-appid"' in html
     assert 'id="set-dt-secret"' in html
-    assert 'id="set-dt-group"' in html
+    assert 'id="set-dt-groups"' in html
     assert "previewSelectedBreed()" in html
     assert 'role="tabpanel"' in html
     assert "skip-link" in html
-    # Today strict order: Homework -> Todo -> Review/Preview -> Custom Tasks -> Teacher Feedback
+    # Today strict order: Homework -> Todo -> Review/Preview -> Teacher Feedback; Custom Tasks managed in Settings
     assert (
         html.index('id="assignments-list"')
         < html.index('id="action-section"')
         < html.index('id="today-review-list"')
-        < html.index('id="custom-tasks-list"')
         < html.index('id="today-class-perf-list"')
+        < html.index('id="tab-settings"')
+        < html.index('id="custom-tasks-list"')
     )
     # Growth strict order: 成长日历 -> 教师表扬看板 -> 教材学情 -> 习惯统计 -> 学习记忆
     assert (

@@ -161,7 +161,7 @@ def test_reminder_lifecycle_reschedule_quiet_hours_mismatch_expiry_and_revision(
 
 def test_parent_dingtalk_alert_defers_in_quiet_hours(db_session):
     fam = db_session.get(Family, "fam_a")
-    fam.dingtalk_webhook_url = "https://oapi.dingtalk.com/robot/send?access_token=demo_family_bot"
+    fam.dingtalk_webhook_url = "https://oapi.dingtalk.com/robot/send?access_token=" + "a" * 64
     db_session.commit()
 
     quiet_now = datetime(2026, 11, 18, 13, 0, tzinfo=timezone.utc)  # 21:00 UTC+8

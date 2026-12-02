@@ -78,6 +78,8 @@ def test_natural_language_curriculum_dictation_by_voice_and_dingtalk(client, db_
     from backend.learning.dictation import get_active_dictation
     active = get_active_dictation(db_session, student_id="stu_he")
     assert active is not None
+    while active.status == "in_progress":
+        dictation_action(db_session, session_id=active.id, action="next")
     done_sess, queued = complete_dictation_self_check(db_session, session_id=active.id, missed_words=["住宅"])
     assert done_sess.status == "completed"
     assert set(q.problem_id for q in queued) == {"dictation_word:重叠", "dictation_word:住宅"}
@@ -112,7 +114,10 @@ def test_guardian_natural_dictation_and_hardware_audio_turn(client):
 
 
 def test_explicit_multiline_word_list_dictation_from_dingtalk(client):
-    msg = "就是听写一下词语；第 17 组：\n\n崇山峻岭\n\n盘旋\n\n扩建\n\n修筑\n\n平整"
+    msg = (
+        "就是听写一下词语；第 17 组：\n\n崇山峻岭\n\n盘旋\n\n扩建\n\n"
+        "第 18 组：\n\n柱子\n\n栏杆"
+    )
     res = client.post(
         "/v1/dingtalk/bot/callback",
         headers={"X-Family-Id": "fam_a"},
@@ -121,6 +126,18 @@ def test_explicit_multiline_word_list_dictation_from_dingtalk(client):
     assert res.status_code == 200
     body = res.json()
     assert body.get("dictation_session_id") is not None
-    assert "第 17 组听写" in body["markdown"]["text"]
+    assert "第17、18组听写" in body["markdown"]["text"]
     assert "共 5 个词" in body["markdown"]["text"]
     assert "崇山峻岭" in body["markdown"]["text"]
+
+    # Child voice recalls the saved custom word list using Chinese numerals ('第十七组')
+    recall = client.post(
+        "/v1/guardian/dictation/natural",
+        headers={"X-Family-Id": "fam_a"},
+        json={"student_id": "stu_he", "utterance": "开始听写第十七组"},
+    )
+    assert recall.status_code == 200
+    rbody = recall.json()
+    assert rbody["found"] is True
+    assert rbody["word_count"] == 5
+    assert "崇山峻岭" in rbody["spoken_text"]

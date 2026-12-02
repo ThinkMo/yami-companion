@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 import json
 from pathlib import Path
 
@@ -11,9 +12,12 @@ def _load_fixture() -> dict:
     return json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
 
 
-def test_incremental_sync_incomplete_page_revision_auth_failure_and_voice_query(client):
+def test_incremental_sync_incomplete_page_revision_auth_failure_and_voice_query(client, monkeypatch):
     fx = _load_fixture()
     init_batch = fx["initial_batch"]
+    now = datetime.fromisoformat(fx["correction_batch"]["watermark_iso"])
+    monkeypatch.setattr("backend.services.assignments.utcnow", lambda: now)
+    monkeypatch.setattr("backend.services.dingtalk_sync.utcnow", lambda: now)
 
     # 1. Incomplete pagination must NOT advance watermark
     incomplete_resp = client.post(

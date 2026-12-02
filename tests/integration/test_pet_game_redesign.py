@@ -74,13 +74,11 @@ def test_pet_time_decay_runaway_recall_and_economy(client, db_session):
     assert blocked_play["played"] is False
     assert blocked_play["is_runaway"] is True
 
-    # 5b. Adopting/switching breed while runaway resets to healthy non-runaway pet
+    # Updating an adopted companion preserves the outstanding recall.
     adopted = adopt_pet(db_session, family_id="fam_a", student_id="stu_he", breed_or_species="布偶猫", nickname="布丁", now=t_7d)
     assert adopted["adopted"] is True
-    assert adopted["pet"]["is_runaway"] is False
-    assert adopted["pet"]["hunger"] == 88 and adopted["pet"]["happiness"] == 94
-    # Re-trigger runaway for recall test below
-    simulate_pet_unattended_days(db_session, family_id="fam_a", student_id="stu_he", days=7, now=t_7d)
+    assert adopted["pet"]["is_runaway"] is True
+    assert adopted["pet"]["hunger"] == 0
     pet_7d = get_or_create_pet(db_session, family_id="fam_a", student_id="stu_he", now=t_7d)
 
     # 6. Recall fails when coins < 100

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 
 import pytest
 from sqlalchemy import select
@@ -18,7 +19,7 @@ from backend.submissions.service import (
 def _seed_english_assignment(db_session) -> Assignment:
     now = datetime(2026, 11, 18, 11, 0, tzinfo=timezone.utc)  # 19:00 UTC+8 (not quiet hours)
     fam = db_session.get(Family, "fam_a")
-    fam.dingtalk_webhook_url = "https://oapi.dingtalk.com/robot/send?access_token=demo_family_bot"
+    fam.dingtalk_webhook_url = "https://oapi.dingtalk.com/robot/send?access_token=" + "a" * 64
     asg = Assignment(
         id="asg_eng_he",
         family_id="fam_a",
@@ -39,7 +40,8 @@ def _seed_english_assignment(db_session) -> Assignment:
     return asg
 
 
-def test_submission_provenance_priority_daily_cap_and_parent_alert(db_session):
+def test_submission_provenance_priority_daily_cap_and_parent_alert(db_session, monkeypatch):
+    monkeypatch.setattr("urllib.request.urlopen", lambda *args, **kwargs: BytesIO(b'{"errcode":0}'))
     asg = _seed_english_assignment(db_session)
     now = datetime(2026, 11, 18, 11, 15, tzinfo=timezone.utc)  # 19:15 UTC+8
 
