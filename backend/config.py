@@ -12,7 +12,15 @@ class Settings(BaseSettings):
     jwt_secret: str = "yami-dev-jwt-secret-change-in-prod"
     jwt_ttl_seconds: int = 86400 * 14
 
-    # Agent Harness provider routing: auto | volc_plan | tencent_plan | doubao_seed | deepseek
+    # Deployment backend profile: auto | workbuddy | saas
+    backend_profile: str = "auto"
+
+    # WorkBuddy / Octop / Ollama local OpenAI-compatible gateway (zero extra cloud keys)
+    workbuddy_base_url: str = ""
+    workbuddy_api_key: str = ""
+    workbuddy_model: str = "auto"
+
+    # Agent Harness provider routing: auto | workbuddy | volc_plan | tencent_plan | doubao_seed | deepseek
     agent_provider: str = "auto"
 
     # Volcengine Ark Agent Plan / Coding Plan (OpenAI-compatible /chat/completions)

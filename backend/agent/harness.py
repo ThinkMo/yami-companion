@@ -846,7 +846,7 @@ class YamiAgentHarness:
         family_id: str,
         student_id: str,
         utterance: str,
-        preferred_provider: Literal["auto", "volc_plan", "tencent_plan", "doubao_seed", "deepseek"] = "auto",
+        preferred_provider: Literal["auto", "workbuddy", "volc_plan", "tencent_plan", "doubao_seed", "deepseek"] = "auto",
     ) -> AgentTurnResult:
         # 1. Pre-hook: Child safety input filter
         safety_in = self.safety.check_input(utterance)
@@ -1063,7 +1063,7 @@ class YamiAgentHarness:
 
         # 4. Resilient Agentic Loop: 1 fast retry per provider + automatic failover (never silent!)
         effective_pref = settings.agent_provider if preferred_provider == "auto" else preferred_provider
-        all_candidates = ["volc_plan", "tencent_plan", "doubao_seed", "deepseek"]
+        all_candidates = ["workbuddy", "volc_plan", "tencent_plan", "doubao_seed", "deepseek"]
         if effective_pref in all_candidates:
             provider_order = [effective_pref] + [p for p in all_candidates if p != effective_pref]
         else:
@@ -1079,7 +1079,21 @@ class YamiAgentHarness:
         for prov in provider_order:
             for attempt in range(2):
                 try:
-                    if prov == "volc_plan" and settings.volc_plan_api_key:
+                    if prov == "workbuddy" and settings.workbuddy_base_url.strip():
+                        reply_text, called_tools, pt, ct = self._run_openai_chat_loop(
+                            db,
+                            base_url=settings.workbuddy_base_url.strip(),
+                            api_key=settings.workbuddy_api_key.strip() or "workbuddy-local",
+                            model=settings.workbuddy_model.strip() or "auto",
+                            envelope=envelope,
+                            family_id=family_id,
+                            student_id=student_id,
+                        )
+                        if reply_text:
+                            used_provider = "workbuddy"
+                            used_model = settings.workbuddy_model.strip() or "auto"
+                            break
+                    elif prov == "volc_plan" and settings.volc_plan_api_key:
                         reply_text, called_tools, pt, ct = self._run_openai_chat_loop(
                             db,
                             base_url=settings.volc_plan_base_url,

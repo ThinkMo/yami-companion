@@ -252,15 +252,42 @@ def run_dingtalk_agent_turn(
 
     plan: Optional[dict[str, Any]] = None
     used_provider = "none"
-    try:
-        plan, used_provider = _call_multimodal_doubao_seed(
-            user_text=user_text,
-            context_text=context_text,
-            image_bytes=image_bytes,
-            mime_type=mime_type,
-        )
-    except Exception as exc:
-        logger.warning("Doubao Seed DingTalk agent failed (%s), trying DeepSeek fallback", exc)
+    if settings.workbuddy_base_url.strip():
+        try:
+            from backend.providers.llm import OpenAICompatLLMProvider
+
+            wb = OpenAICompatLLMProvider()
+            user_prompt = f"[家庭当前上下文]\n{context_text}\n\n[家长/老师消息]\n{user_text}"
+            if image_bytes:
+                raw, used_provider = wb.vision_analyze(
+                    image_bytes=image_bytes,
+                    mime_type=mime_type,
+                    system_prompt=DINGTALK_AGENT_SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    max_tokens=1024,
+                )
+            else:
+                raw, used_provider = wb.chat_completion(
+                    [
+                        {"role": "system", "content": DINGTALK_AGENT_SYSTEM_PROMPT},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    max_tokens=1024,
+                )
+            plan = _extract_json_object(raw)
+        except Exception as exc:
+            logger.warning("WorkBuddy DingTalk agent failed (%s), trying SaaS providers", exc)
+
+    if plan is None:
+        try:
+            plan, used_provider = _call_multimodal_doubao_seed(
+                user_text=user_text,
+                context_text=context_text,
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+            )
+        except Exception as exc:
+            logger.warning("Doubao Seed DingTalk agent failed (%s), trying DeepSeek fallback", exc)
 
     if plan is None and not image_bytes:
         try:

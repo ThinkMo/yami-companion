@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Literal, Optional
 import uuid
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
@@ -1450,3 +1450,31 @@ def seed_demo_data(db: Session = Depends(get_db)):
         process_memory_outbox(db, graphiti=get_shared_graphiti(), now=now)
 
     return {"seeded": True, "family_id": "fam_a", "students": ["stu_he", "stu_le"]}
+
+
+@router.get("/family/export")
+def guardian_export_family_bundle(
+    include_conversations: bool = False,
+    x_family_id: str = Depends(get_current_family_id),
+    db: Session = Depends(get_db),
+):
+    from backend.services.migration import export_family_bundle
+
+    try:
+        return export_family_bundle(db, x_family_id, include_conversations=include_conversations)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/family/import")
+def guardian_import_family_bundle(
+    bundle: dict = Body(...),
+    x_family_id: str = Depends(get_current_family_id),
+    db: Session = Depends(get_db),
+):
+    from backend.services.migration import import_family_bundle
+
+    try:
+        return import_family_bundle(db, x_family_id, bundle)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

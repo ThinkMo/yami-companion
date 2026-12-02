@@ -15,6 +15,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import platform
@@ -170,6 +171,70 @@ def cmd_start(port: int = 8000, seed_demo: bool = False, with_dingtalk: bool = T
         shutdown()
 
 
+def cmd_workbuddy(port: int = 8000) -> None:
+    """Configure .workbuddy/mcp.json with the local venv Python and start Yami in workbuddy profile."""
+    py = venv_bin("python")
+    if not py.exists():
+        cmd_setup(prod=False)
+    wb_dir = ROOT / ".workbuddy"
+    wb_dir.mkdir(exist_ok=True)
+    mcp_cfg = {
+        "mcpServers": {
+            "yami-companion": {
+                "command": str(py.resolve()),
+                "args": ["-m", "backend.mcp_server"],
+                "cwd": str(ROOT.resolve()),
+                "env": {
+                    "YAMI_BACKEND_PROFILE": "workbuddy",
+                },
+            }
+        }
+    }
+    mcp_path = wb_dir / "mcp.json"
+    mcp_path.write_text(json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.environ["YAMI_BACKEND_PROFILE"] = "workbuddy"
+    print(f"==> Generated WorkBuddy MCP config: {mcp_path}")
+    print("==> In WorkBuddy, trust 'yami-companion' MCP and drop homework photos/notices directly (zero extra API keys!).")
+    cmd_start(port=port, seed_demo=False, with_dingtalk=False)
+
+
+def cmd_export(family_id: str, output_path: str, include_conversations: bool = False) -> None:
+    py = venv_bin("python")
+    if not py.exists():
+        cmd_setup(prod=False)
+    script = (
+        "import json, sys; from backend.db import SessionLocal, init_db; "
+        "from backend.services.migration import export_family_bundle; "
+        "init_db(); "
+        "db = SessionLocal(); "
+        "data = export_family_bundle(db, sys.argv[1], include_conversations=(sys.argv[3] == '1')); "
+        "open(sys.argv[2], 'w', encoding='utf-8').write(json.dumps(data, ensure_ascii=False, indent=2)); "
+        "print(f'Exported family {sys.argv[1]} -> {sys.argv[2]} (bundle_id={data[\"bundle_id\"]})')"
+    )
+    raise SystemExit(
+        subprocess.call(
+            [str(py), "-c", script, family_id, output_path, "1" if include_conversations else "0"],
+            cwd=str(ROOT),
+        )
+    )
+
+
+def cmd_import(family_id: str, input_path: str) -> None:
+    py = venv_bin("python")
+    if not py.exists():
+        cmd_setup(prod=False)
+    script = (
+        "import json, sys; from backend.db import SessionLocal, init_db; "
+        "from backend.services.migration import import_family_bundle; "
+        "init_db(); "
+        "db = SessionLocal(); "
+        "bundle = json.loads(open(sys.argv[2], 'r', encoding='utf-8').read()); "
+        "res = import_family_bundle(db, sys.argv[1], bundle); "
+        "print(json.dumps(res, ensure_ascii=False, indent=2))"
+    )
+    raise SystemExit(subprocess.call([str(py), "-c", script, family_id, input_path], cwd=str(ROOT)))
+
+
 def cmd_test() -> None:
     py = venv_bin("python")
     if not py.exists():
@@ -191,6 +256,18 @@ def main() -> None:
     p_demo = sub.add_parser("demo", help="Auto-setup, seed demo data, and start immediately")
     p_demo.add_argument("--port", type=int, default=8000)
 
+    p_wb = sub.add_parser("workbuddy", help="Generate .workbuddy/mcp.json and start in WorkBuddy local mode")
+    p_wb.add_argument("--port", type=int, default=8000)
+
+    p_exp = sub.add_parser("export", help="Export a portable family migration bundle JSON")
+    p_exp.add_argument("--family", default="fam_a")
+    p_exp.add_argument("-o", "--output", default="yami-family-bundle.json")
+    p_exp.add_argument("--include-conversations", action="store_true")
+
+    p_imp = sub.add_parser("import", help="Import a family migration bundle JSON into target family")
+    p_imp.add_argument("input", help="Path to exported bundle JSON")
+    p_imp.add_argument("--family", default="fam_a")
+
     sub.add_parser("test", help="Run pytest suite")
 
     args = parser.parse_args()
@@ -200,6 +277,12 @@ def main() -> None:
         cmd_start(port=args.port, seed_demo=False, with_dingtalk=not args.no_dingtalk)
     elif args.command == "demo":
         cmd_start(port=args.port, seed_demo=True, with_dingtalk=False)
+    elif args.command == "workbuddy":
+        cmd_workbuddy(port=args.port)
+    elif args.command == "export":
+        cmd_export(args.family, args.output, include_conversations=args.include_conversations)
+    elif args.command == "import":
+        cmd_import(args.family, args.input)
     elif args.command == "test":
         cmd_test()
 

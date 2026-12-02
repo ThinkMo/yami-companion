@@ -1,0 +1,354 @@
+"""Zero-dependency JSON-RPC 2.0 STDIO MCP Server for WorkBuddy & Desktop AI Agents.
+
+Allows WorkBuddy (using its own built-in multimodal/chat models — zero extra API keys required!)
+to directly manage Yami Learning Companion assignments, teacher praise, dictations, growth analytics,
+and family migration bundles.
+
+Usage:
+    python -m backend.mcp_server
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import sys
+from typing import Any, Optional
+import uuid
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.config import settings
+from backend.db import SessionLocal, init_db
+from backend.learning.dictation import create_dictation_session
+from backend.models import Assignment, Family, GrowthRecord, Student
+from backend.providers import get_capabilities
+from backend.services.assignments import get_student_assignments
+from backend.services.migration import export_family_bundle
+from backend.services.wellbeing import build_growth_analytics
+
+MCP_PROTOCOL_VERSION = "2024-11-05"
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "yami_get_capabilities",
+        "description": "Inspect Yami backend deployment profile (workbuddy vs saas) and available capabilities.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "yami_list_students",
+        "description": "List all students in the configured Yami family.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"family_id": {"type": "string", "description": "Optional family ID (defaults to YAMI_FAMILY_ID)"}},
+        },
+    },
+    {
+        "name": "yami_get_today_overview",
+        "description": "Get today's assignments, completion progress, and pending items for a student.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "student_id": {"type": "string", "description": "Student ID (optional if family has 1 student)"},
+                "family_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "yami_add_assignment",
+        "description": "Create a homework assignment or school notice todo (use subject='家校通知' for notices/signatures).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["subject", "content"],
+            "properties": {
+                "student_id": {"type": "string"},
+                "family_id": {"type": "string"},
+                "subject": {"type": "string", "description": "数学 / 语文 / 英语 / 科学 / 家校通知"},
+                "content": {"type": "string", "description": "Concrete assignment or notice description"},
+                "page_ref": {"type": "string"},
+                "submission_mode": {
+                    "type": "string",
+                    "enum": ["paper_next_day", "dingtalk_online", "none", "unknown"],
+                },
+            },
+        },
+    },
+    {
+        "name": "yami_record_teacher_praise",
+        "description": "Record teacher praise or classroom performance feedback into the student's growth profile.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["title", "content"],
+            "properties": {
+                "student_id": {"type": "string"},
+                "family_id": {"type": "string"},
+                "title": {"type": "string"},
+                "content": {"type": "string"},
+                "teacher_name": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "yami_create_dictation",
+        "description": "Create a voice dictation session for the student from an explicit word list (delivered to Mosaico).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["title", "words"],
+            "properties": {
+                "student_id": {"type": "string"},
+                "family_id": {"type": "string"},
+                "title": {"type": "string"},
+                "subject": {"type": "string", "default": "语文"},
+                "words": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of words/phrases to dictate",
+                },
+            },
+        },
+    },
+    {
+        "name": "yami_get_growth_summary",
+        "description": "Get habit streaks, 7-day homework completion rate, teacher praise count, and emotion barometer.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "student_id": {"type": "string"},
+                "family_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "yami_export_family_bundle",
+        "description": "Export a portable JSON migration bundle for moving family data between local WorkBuddy and Cloud SaaS.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "family_id": {"type": "string"},
+                "include_conversations": {"type": "boolean", "default": False},
+            },
+        },
+    },
+]
+
+
+def _resolve_family_and_student(
+    db: Session,
+    family_id: Optional[str],
+    student_id: Optional[str],
+) -> tuple[str, Student]:
+    fid = (family_id or settings.family_id or "fam_a").strip()
+    fam = db.get(Family, fid)
+    if fam is None:
+        fam = db.scalar(select(Family).order_by(Family.created_at.asc()))
+        if fam is None:
+            raise ValueError("no_family_initialized")
+        fid = fam.id
+    if student_id:
+        stu = db.get(Student, student_id)
+        if stu is None or stu.family_id != fid:
+            raise ValueError("student_not_found_in_family")
+        return fid, stu
+    stu = db.scalar(select(Student).where(Student.family_id == fid).order_by(Student.created_at.asc()))
+    if stu is None:
+        raise ValueError("no_student_in_family")
+    return fid, stu
+
+
+def dispatch_tool_call(db: Session, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if name == "yami_get_capabilities":
+        return get_capabilities()
+
+    if name == "yami_list_students":
+        fid = (arguments.get("family_id") or settings.family_id or "fam_a").strip()
+        fam = db.get(Family, fid) or db.scalar(select(Family).order_by(Family.created_at.asc()))
+        if fam is None:
+            return {"family_id": fid, "students": []}
+        rows = list(db.scalars(select(Student).where(Student.family_id == fam.id).order_by(Student.created_at.asc())))
+        return {
+            "family_id": fam.id,
+            "family_name": fam.name,
+            "students": [
+                {"id": s.id, "name": s.name, "grade": s.grade, "textbook_version": s.textbook_version}
+                for s in rows
+            ],
+        }
+
+    if name == "yami_get_today_overview":
+        fid, stu = _resolve_family_and_student(db, arguments.get("family_id"), arguments.get("student_id"))
+        data = get_student_assignments(db, family_id=fid, student_id=stu.id, today_only=True)
+        return {
+            "family_id": fid,
+            "student_id": stu.id,
+            "student_name": stu.name,
+            "assignments": [a.model_dump(mode="json") for a in data.assignments],
+        }
+
+    if name == "yami_add_assignment":
+        fid, stu = _resolve_family_and_student(db, arguments.get("family_id"), arguments.get("student_id"))
+        subject = str(arguments.get("subject") or "数学").strip()
+        content = str(arguments.get("content") or "").strip()
+        if len(content) < 2:
+            raise ValueError("assignment_content_too_short")
+        now = datetime.now(timezone.utc)
+        asg_id = f"asg_{uuid.uuid4().hex[:10]}"
+        asg = Assignment(
+            id=asg_id,
+            family_id=fid,
+            student_id=stu.id,
+            source_conversation_id="workbuddy_mcp",
+            source_message_id=f"wb_{asg_id}",
+            sender_id="workbuddy",
+            sender_name="WorkBuddy",
+            subject=subject,
+            content=content,
+            page_ref=(arguments.get("page_ref") or None),
+            submission_mode=str(arguments.get("submission_mode") or "paper_next_day"),
+            published_at=now,
+            expires_at=now + timedelta(days=7),
+        )
+        db.add(asg)
+        db.commit()
+        return {
+            "created": True,
+            "assignment_id": asg.id,
+            "student_id": stu.id,
+            "student_name": stu.name,
+            "subject": asg.subject,
+            "content": asg.content,
+        }
+
+    if name == "yami_record_teacher_praise":
+        fid, stu = _resolve_family_and_student(db, arguments.get("family_id"), arguments.get("student_id"))
+        teacher = str(arguments.get("teacher_name") or "老师").strip()
+        rec = GrowthRecord(
+            id=f"gr_{uuid.uuid4().hex[:10]}",
+            family_id=fid,
+            student_id=stu.id,
+            category="teacher_praise",
+            title=str(arguments.get("title") or "老师表扬").strip(),
+            content=str(arguments.get("content") or "").strip(),
+            evidence=f"来源：WorkBuddy 录入（{teacher}）",
+            verified=True,
+        )
+        db.add(rec)
+        db.commit()
+        return {"recorded": True, "growth_record_id": rec.id, "student_name": stu.name, "title": rec.title}
+
+    if name == "yami_create_dictation":
+        fid, stu = _resolve_family_and_student(db, arguments.get("family_id"), arguments.get("student_id"))
+        raw_words = arguments.get("words") or []
+        word_pairs = [(str(w).strip(), "") for w in raw_words if str(w).strip()]
+        if not word_pairs:
+            raise ValueError("words_required")
+        subj = "英语" if str(arguments.get("subject") or "").strip() == "英语" else "语文"
+        sess = create_dictation_session(
+            db,
+            family_id=fid,
+            student_id=stu.id,
+            subject=subj,
+            source="parent_dingtalk",
+            title=str(arguments.get("title") or "语音听写").strip(),
+            words=word_pairs,
+        )
+        return {
+            "created": True,
+            "session_id": sess.id,
+            "student_name": stu.name,
+            "title": sess.title,
+            "word_count": len(sess.words),
+        }
+
+    if name == "yami_get_growth_summary":
+        fid, stu = _resolve_family_and_student(db, arguments.get("family_id"), arguments.get("student_id"))
+        ga = build_growth_analytics(db, family_id=fid, student_id=stu.id)
+        return {
+            "student_id": stu.id,
+            "student_name": stu.name,
+            "habit_summary": ga.get("habit_summary"),
+            "emotion_barometer": ga.get("emotion_barometer"),
+            "teacher_praise_total": (ga.get("teacher_praise_board") or {}).get("total_count", 0),
+        }
+
+    if name == "yami_export_family_bundle":
+        fid, _ = _resolve_family_and_student(db, arguments.get("family_id"), None)
+        return export_family_bundle(
+            db,
+            fid,
+            include_conversations=bool(arguments.get("include_conversations", False)),
+        )
+
+    raise ValueError(f"unknown_tool:{name}")
+
+
+def handle_jsonrpc_message(db: Session, msg: dict[str, Any]) -> Optional[dict[str, Any]]:
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+
+    if method == "notifications/initialized":
+        return None
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "yami-companion", "version": "0.2.0"},
+            },
+        }
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+
+    if method == "tools/call":
+        tool_name = str(params.get("name") or "")
+        tool_args = params.get("arguments") or {}
+        try:
+            payload = dispatch_tool_call(db, tool_name, tool_args)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                    "isError": False,
+                },
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}],
+                    "isError": True,
+                },
+            }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def main() -> None:
+    init_db()
+    for line in sys.stdin:
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            msg = json.loads(raw)
+        except Exception:
+            continue
+        with SessionLocal() as db:
+            resp = handle_jsonrpc_message(db, msg)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

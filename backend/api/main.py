@@ -134,6 +134,13 @@ def api_agent_metrics() -> dict:
     }
 
 
+@app.get("/v1/capabilities")
+def api_capabilities() -> dict[str, Any]:
+    from backend.providers import get_capabilities
+
+    return get_capabilities()
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -1488,6 +1495,16 @@ async def api_voice_audio_turn(
             pcm = _synthesize_macos_chinese_tts_pcm(text)
             if pcm:
                 src = "macos_tingting_tts"
+        if not pcm:
+            from backend.providers.voice import _edge_tts_pcm, _windows_sapi_pcm
+
+            pcm = _edge_tts_pcm(text)
+            if pcm:
+                src = "edge_tts"
+            else:
+                pcm = _windows_sapi_pcm(text)
+                if pcm:
+                    src = "windows_sapi_tts"
         if not pcm:
             pcm = _synthesize_fallback_chime_pcm(16000)
         return pcm, src

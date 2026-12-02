@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "yami-companion": {
+      "command": "python3",
+      "args": ["-m", "backend.mcp_server"],
+      "env": {
+        "YAMI_BACKEND_PROFILE": "workbuddy"
+      }
+    }
+  }
+}

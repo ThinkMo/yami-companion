@@ -10,6 +10,7 @@ __pycache__/
 design-system/
 docs/superpowers/
 docs/yami/
+docs/ROADMAP_*.md
 firmware/
 .venv/
 node_modules/
