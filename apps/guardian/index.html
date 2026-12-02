@@ -4,9 +4,6 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>芽米学习伙伴 · 家长端</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
   <style>
     /* ==========================================================================
        方案 1 · 晨光白瓷（Google Workspace 3-Column Clean Porcelain Design Tokens）
@@ -1302,6 +1299,22 @@
       margin-bottom: 12px;
     }
     [hidden] { display: none !important; }
+    /* Mobile portrait polish (375px-430px phone screens for daily parent use & video demos) */
+    @media (max-width: 640px) {
+      .top-bar {
+        padding: 10px 12px;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .brand-name { font-size: 0.9375rem; }
+      .main-content { padding: 12px 12px 84px; }
+      .card-grid-2 { grid-template-columns: 1fr; }
+      .input-row { flex-direction: column; align-items: stretch; }
+      .praise-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .asg-header { flex-direction: column; align-items: flex-start; gap: 6px; }
+      .section-head { flex-wrap: wrap; gap: 8px; }
+      .md-card { padding: 14px; }
+    }
   </style>
 </head>
 <body>
@@ -1952,6 +1965,20 @@
             </div>
           </div>
         </div>
+        <div class="md-card" style="gap: 12px;">
+          <div class="asg-header">
+            <div>
+              <h2 class="title-md">后端运行模式与数据迁移</h2>
+              <p class="body-sm" id="backend-profile-desc">正在检测当前后端模式…</p>
+            </div>
+            <span id="backend-profile-badge" class="badge badge-neutral">检测中</span>
+          </div>
+          <div class="badge-row">
+            <button type="button" class="btn btn-outlined btn-sm" onclick="exportFamilyMigrationBundle()">导出家庭迁移包 (JSON)</button>
+            <button type="button" class="btn btn-tonal btn-sm" onclick="document.getElementById('import-bundle-file').click()">导入家庭迁移包 (JSON)</button>
+            <input type="file" id="import-bundle-file" accept=".json,application/json" hidden onchange="importFamilyMigrationBundle(event)" />
+          </div>
+        </div>
       </section>
     </main>
 
@@ -2075,14 +2102,7 @@
   <!-- Non-blocking M3 Snackbar -->
   <div id="snackbar" class="snackbar" role="status" aria-live="polite"></div>
 
-  <!-- Conditional Modern Web Polyfills (Only loaded when native support is missing) -->
   <script type="module">
-    if (!('commandForElement' in HTMLButtonElement.prototype)) {
-      import('https://esm.run/invokers-polyfill');
-    }
-    if (!Object.hasOwn(HTMLElement.prototype, 'popover')) {
-      import('https://unpkg.com/@oddbird/popover-polyfill@latest/dist/popover.min.js');
-    }
     if (!CSS.supports('container-type', 'scroll-state')) {
       const bar = document.querySelector('.top-bar');
       let lastY = window.scrollY;
@@ -2121,6 +2141,63 @@
       el.classList.add('is-visible');
       clearTimeout(snackbarTimer);
       snackbarTimer = setTimeout(() => el.classList.remove('is-visible'), 3400);
+    }
+
+    async function loadBackendCapabilities() {
+      try {
+        const res = await fetch('/v1/capabilities');
+        if (!res.ok) return;
+        const cap = await res.json();
+        const badge = document.getElementById('backend-profile-badge');
+        const desc = document.getElementById('backend-profile-desc');
+        if (badge) {
+          badge.textContent = cap.profile === 'workbuddy' ? 'WorkBuddy 本地模式' : '云端 SaaS 模式';
+          badge.className = 'badge badge-primary';
+        }
+        if (desc) {
+          desc.textContent = cap.profile === 'workbuddy'
+            ? '当前运行在本机 WorkBuddy 零额外模型模式；支持导出家庭数据包一键迁移至云端 SaaS。'
+            : '当前运行在云端 SaaS 托管模式（无需家中电脑在线）；支持随时导出家庭数据备份或迁移至本地。';
+        }
+      } catch (_) {}
+    }
+
+    async function exportFamilyMigrationBundle() {
+      try {
+        const bundle = await api('/v1/guardian/family/export');
+        const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `yami-family-${bundle.bundle_id || 'backup'}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+        showSnackbar('家庭迁移包已导出（不含登录会话与设备密钥）');
+      } catch (err) {
+        if (err instanceof StaleContext) return;
+        showSnackbar(`导出失败：${err.message}`);
+      }
+    }
+
+    async function importFamilyMigrationBundle(event) {
+      const file = event?.target?.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const bundle = JSON.parse(text);
+        const res = await api('/v1/guardian/family/import', {
+          method: 'POST',
+          body: JSON.stringify(bundle),
+        });
+        const c = res.counts || {};
+        showSnackbar(`迁移导入成功：作业 ${c.assignments || 0} 条、成长 ${c.growth_records || 0} 条、记忆 ${c.learner_memories || 0} 条`);
+        await restartSession();
+      } catch (err) {
+        if (err instanceof StaleContext) return;
+        showSnackbar(`导入失败：${err.message}`);
+      } finally {
+        if (event?.target) event.target.value = '';
+      }
     }
 
     function escapeHtml(str) {
@@ -2376,7 +2453,7 @@
       if (tab === 'today') loadToday();
       if (tab === 'growth') { loadGrowthAnalytics(); runAction(loadGrowth()); runAction(loadMemories()); loadConversations(); }
       if (tab === 'skills') { loadStudentSkills(); runAction(loadDictations()); }
-      if (tab === 'settings') { refreshAuthStatus(); loadWebhookSettings(); loadGuardianPet(); loadCustomTasks(); }
+      if (tab === 'settings') { refreshAuthStatus(); loadWebhookSettings(); loadGuardianPet(); loadCustomTasks(); loadBackendCapabilities(); }
     }
 
     function renderCurriculumSubject(subKey) {

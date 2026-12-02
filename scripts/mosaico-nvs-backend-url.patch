@@ -1,0 +1,25 @@
+--- a/main/main.c
++++ b/main/main.c
+@@ -14,7 +14,7 @@
+ #include "yami_net.h"
+ 
+ #ifndef YAMI_BACKEND_URL
+-#define YAMI_BACKEND_URL "http://192.168.2.105:8000"
++#define YAMI_BACKEND_URL "http://yami.local:8000"
+ #endif
+ 
+ static const char *TAG = "yami";
+--- a/main/yami_audio.c
++++ b/main/yami_audio.c
+@@ -882,7 +882,10 @@
+         return ESP_ERR_INVALID_ARG;
+     }
+     s_audio.controller = controller;
+-    snprintf(s_audio.backend_url, sizeof(s_audio.backend_url), "%s", backend_base_url);
++    if (!yami_nvs_load_backend_url(s_audio.backend_url, sizeof(s_audio.backend_url))) {
++        snprintf(s_audio.backend_url, sizeof(s_audio.backend_url), "%s", backend_base_url);
++    }
++    ESP_LOGI(TAG, "Audio/vision backend URL: %s", s_audio.backend_url);
+     s_audio.interact_ready_sem = xSemaphoreCreateBinary();
+     s_audio.turn_start_sem = xSemaphoreCreateBinary();
+     s_audio.phase = YAMI_TURN_IDLE;
