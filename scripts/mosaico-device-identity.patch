@@ -1,0 +1,161 @@
+--- a/main/yami_nvs.c
++++ b/main/yami_nvs.c
+@@ -25,7 +25,7 @@
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+         );
+     } else {
+-        snprintf(out, out_cap, "mosaico-yami-s31");
++        out[0] = '\0';
+     }
+ }
+ 
+--- a/main/yami_audio.c
++++ b/main/yami_audio.c
+@@ -22,7 +22,19 @@
+ #include "model_path.h"
+ #include "yami_camera.h"
+ #include "yami_net.h"
++#include "yami_nvs.h"
+ #include "yami_ws.h"
++
++static void set_device_headers(esp_http_client_handle_t client)
++{
++    char uid[32] = {0};
++    char token[96] = {0};
++    yami_nvs_get_hardware_uid(uid, sizeof(uid));
++    esp_http_client_set_header(client, "X-Hardware-Uid", uid);
++    if (yami_nvs_load_device_token(token, sizeof(token))) {
++        esp_http_client_set_header(client, "X-Device-Token", token);
++    }
++}
+ 
+ static const char *TAG = "yami_audio";
+ 
+@@ -487,7 +499,7 @@
+         return;
+     }
+     esp_http_client_set_header(client, "Content-Type", "audio/pcm");
+-    esp_http_client_set_header(client, "X-Hardware-Uid", "mosaico-yami-s31");
++    set_device_headers(client);
+ 
+     esp_err_t err = esp_http_client_open(client, (int)captured);
+     if (err == ESP_OK) {
+@@ -581,7 +593,7 @@
+ 
+     bool ws_ok = false;
+     if (ws_ready) {
+-        const char *eot = "{\"type\":\"end_of_turn\",\"hardware_uid\":\"mosaico-yami-s31\"}";
++        const char *eot = "{\"type\":\"end_of_turn\"}";
+         if (yami_ws_send_text(&ws, eot) == 0) {
+             size_t eff_cap = 256 * 1024;
+             uint8_t *rx_buf = heap_caps_malloc(eff_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+@@ -700,7 +712,7 @@
+     esp_http_client_handle_t client = esp_http_client_init(&cfg);
+     if (client) {
+         esp_http_client_set_header(client, "Content-Type", "image/jpeg");
+-        esp_http_client_set_header(client, "X-Hardware-Uid", "mosaico-yami-s31");
++        set_device_headers(client);
+         esp_http_client_set_post_field(client, (const char *)jpeg, (int)jpeg_size);
+         if (esp_http_client_open(client, (int)jpeg_size) == ESP_OK &&
+             esp_http_client_write(client, (const char *)jpeg, (int)jpeg_size) == (int)jpeg_size) {
+@@ -754,7 +766,7 @@
+         esp_http_client_handle_t client = esp_http_client_init(&cfg);
+         if (client) {
+             esp_http_client_set_header(client, "Content-Type", "image/jpeg");
+-            esp_http_client_set_header(client, "X-Hardware-Uid", "mosaico-yami-s31");
++            set_device_headers(client);
+             esp_http_client_set_post_field(client, (const char *)jpeg, (int)jpeg_size);
+             (void)esp_http_client_perform(client);
+             esp_http_client_cleanup(client);
+--- a/main/yami_net.c
++++ b/main/yami_net.c
+@@ -324,8 +324,8 @@
+ static void push_active_student_slot(int slot)
+ {
+     char url[256];
+-    snprintf(url, sizeof(url), "%s/v1/devices/active-student?hardware_uid=mosaico-yami-s31&slot=%d",
+-             s_backend_url, slot);
++    snprintf(url, sizeof(url), "%s/v1/devices/active-student?hardware_uid=%s&slot=%d",
++             s_backend_url, s_hw_uid, slot);
+     esp_http_client_config_t cfg = {
+         .url = url,
+         .method = HTTP_METHOD_POST,
+@@ -335,6 +335,7 @@
+     if (!client) {
+         return;
+     }
++    esp_http_client_set_header(client, "X-Device-Token", s_dev_token);
+     esp_err_t err = esp_http_client_perform(client);
+     const int status = esp_http_client_get_status_code(client);
+     esp_http_client_cleanup(client);
+@@ -344,8 +345,8 @@
+ static void push_local_pet_feed(int food_slot)
+ {
+     char url[256];
+-    snprintf(url, sizeof(url), "%s/v1/devices/pet-feed?hardware_uid=mosaico-yami-s31&slot=%d",
+-             s_backend_url, food_slot);
++    snprintf(url, sizeof(url), "%s/v1/devices/pet-feed?hardware_uid=%s&slot=%d",
++             s_backend_url, s_hw_uid, food_slot);
+     esp_http_client_config_t cfg = {
+         .url = url,
+         .method = HTTP_METHOD_POST,
+@@ -355,6 +356,7 @@
+     if (!client) {
+         return;
+     }
++    esp_http_client_set_header(client, "X-Device-Token", s_dev_token);
+     esp_err_t err = esp_http_client_perform(client);
+     const int status = esp_http_client_get_status_code(client);
+     esp_http_client_cleanup(client);
+@@ -401,6 +403,10 @@
+ {
+     s_ctrl = controller;
+     yami_nvs_get_hardware_uid(s_hw_uid, sizeof(s_hw_uid));
++    if (!s_hw_uid[0]) {
++        ESP_LOGE(TAG, "Unable to read factory hardware UID");
++        return ESP_FAIL;
++    }
+     if (!yami_nvs_load_backend_url(s_backend_url, sizeof(s_backend_url))) {
+         snprintf(s_backend_url, sizeof(s_backend_url), "%s", backend_base_url);
+     }
+--- a/main/yami_ws.c
++++ b/main/yami_ws.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: Apache-2.0
+ #include "yami_ws.h"
++#include "yami_nvs.h"
+ 
+ #include <errno.h>
+ #include <netdb.h>
+@@ -127,7 +128,14 @@
+     }
+     freeaddrinfo(res);
+ 
+-    char req[384];
++    char uid[32] = {0};
++    char token[96] = {0};
++    yami_nvs_get_hardware_uid(uid, sizeof(uid));
++    if (!uid[0] || !yami_nvs_load_device_token(token, sizeof(token))) {
++        close(sock);
++        return -1;
++    }
++    char req[512];
+     int req_len = snprintf(
+         req,
+         sizeof(req),
+@@ -136,10 +144,13 @@
+         "Upgrade: websocket\r\n"
+         "Connection: Upgrade\r\n"
+         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+-        "Sec-WebSocket-Version: 13\r\n\r\n",
++        "Sec-WebSocket-Version: 13\r\n"
++        "X-Hardware-Uid: %s\r\nX-Device-Token: %s\r\n\r\n",
+         path,
+         host,
+-        port
++        port,
++        uid,
++        token
+     );
+     if (req_len <= 0 || (size_t)req_len >= sizeof(req)) {
+         close(sock);

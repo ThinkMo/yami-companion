@@ -1,0 +1,153 @@
+--- a/main/yami_nvs.c
++++ b/main/yami_nvs.c
+@@ -17,7 +17,8 @@
+         return;
+     }
+     uint8_t mac[6] = {0};
+-    if (esp_efuse_mac_get_default(mac) == ESP_OK) {
++    /* S31 default eFuse reads return EUI-64. Use the six-byte factory MAC shared with Iris. */
++    if (esp_read_mac(mac, ESP_MAC_EFUSE_FACTORY) == ESP_OK) {
+         snprintf(
+             out,
+             out_cap,
+--- a/components/app_hello/app_hello.c
++++ b/components/app_hello/app_hello.c
+@@ -28,6 +28,7 @@
+     atomic_int pending_left_hold;
+     atomic_int pending_right_tap;
+     atomic_int pending_pair_update;
++    char pending_pair_code[16];
+     atomic_int pending_voice_state;
+     atomic_int voice_dirty;
+     atomic_int pending_volume;
+@@ -362,8 +363,13 @@
+         return;
+     }
+     if (atomic_exchange(&s->pending_pair_update, 0)) {
+-        if ((yami_page_t)atomic_load(&s->current_page) == YAMI_PAGE_PAIR) {
+-            render_ui(s);
++        portENTER_CRITICAL(&s_task_lock);
++        memcpy(s->pair_code_buf, s->pending_pair_code, sizeof(s->pair_code_buf));
++        portEXIT_CRITICAL(&s_task_lock);
++        if (s->pair_code_buf[0]) {
++            show_page(s, YAMI_PAGE_PAIR);
++        } else if (atomic_load(&s->current_page) == YAMI_PAGE_PAIR) {
++            show_page(s, YAMI_PAGE_HOME);
+         }
+     }
+     if (atomic_exchange(&s->voice_dirty, 0)) {
+@@ -536,7 +542,9 @@
+     if (!handle || !formatted_code) {
+         return;
+     }
+-    snprintf(handle->pair_code_buf, sizeof(handle->pair_code_buf), "%s", formatted_code);
++    portENTER_CRITICAL(&s_task_lock);
++    strlcpy(handle->pending_pair_code, formatted_code, sizeof(handle->pending_pair_code));
++    portEXIT_CRITICAL(&s_task_lock);
+     atomic_store(&handle->pending_pair_update, 1);
+ }
+ 
+--- a/main/yami_net.c
++++ b/main/yami_net.c
+@@ -193,6 +193,7 @@
+             if (extract_json_str(resp.buf, "device_token", tok, sizeof(tok))) {
+                 snprintf(s_dev_token, sizeof(s_dev_token), "%s", tok);
+                 (void)yami_nvs_save_device_token(s_dev_token);
++                app_hello_set_pairing_code(s_ctrl, "");
+                 s_pairing_code[0] = '\0';
+                 ESP_LOGI(TAG, "Device paired! Persisted device_token to NVS");
+                 return true;
+@@ -257,7 +258,7 @@
+     }
+ }
+ 
+-static void sync_student_profiles(void)
++static bool sync_student_profiles(void)
+ {
+     char url[256];
+     snprintf(url, sizeof(url), "%s/v1/devices/profile-sync?hardware_uid=%s", s_backend_url, s_hw_uid);
+@@ -272,7 +273,7 @@
+     };
+     esp_http_client_handle_t client = esp_http_client_init(&cfg);
+     if (!client) {
+-        return;
++        return false;
+     }
+     if (s_dev_token[0] != '\0') {
+         esp_http_client_set_header(client, "X-Device-Token", s_dev_token);
+@@ -285,11 +286,11 @@
+         ESP_LOGW(TAG, "Device token revoked (401); clearing NVS & re-entering pairing");
+         yami_nvs_clear_device_token();
+         s_dev_token[0] = '\0';
+-        request_live_pairing_code();
+-        return;
++        s_pairing_code[0] = '\0';
++        return true;
+     }
+     if (err != ESP_OK || status != 200) {
+-        return;
++        return false;
+     }
+     char s0[24] = {0};
+     char s1[24] = {0};
+@@ -361,6 +362,7 @@
+         }
+         s_last_dchk = dseq;
+     }
++    return false;
+ }
+ 
+ static void push_active_student_slot(int slot)
+@@ -418,7 +420,9 @@
+                 }
+                 (void)poll_pairing_claim();
+             }
+-            sync_student_profiles();
++            if (sync_student_profiles()) {
++                request_live_pairing_code();
++            }
+             ticks = (ticks + 1) % 96; /* Refresh pairing code every ~8 minutes, profiles every 5s */
+ 
+             /* Responsive 200ms poll for instant hardware pet-feed or student-switch push */
+@@ -427,13 +431,19 @@
+                 const int local_slot = app_hello_consume_local_student_switch(s_ctrl);
+                 if (feed_slot >= 0) {
+                     push_local_pet_feed(feed_slot);
+-                    sync_student_profiles();
++                    if (sync_student_profiles()) {
++                        request_live_pairing_code();
++                    }
+                 } else if (local_slot >= 0) {
+                     push_active_student_slot(local_slot);
+-                    sync_student_profiles();
++                    if (sync_student_profiles()) {
++                        request_live_pairing_code();
++                    }
+                 } else if (s_sync_now) {
+                     s_sync_now = false;
+-                    sync_student_profiles();
++                    if (sync_student_profiles()) {
++                        request_live_pairing_code();
++                    }
+                 }
+                 vTaskDelay(pdMS_TO_TICKS(200));
+             }
+@@ -485,6 +495,6 @@
+     ESP_ERROR_CHECK(esp_wifi_start());
+     (void)esp_wifi_set_ps(WIFI_PS_NONE);
+ 
+-    xTaskCreate(net_sync_task, "yami_net_sync", 6144, NULL, 4, NULL);
++    xTaskCreate(net_sync_task, "yami_net_sync", 10240, NULL, 4, NULL);
+     return ESP_OK;
+ }
+--- a/components/app_hello/include/app_hello.h
++++ b/components/app_hello/include/app_hello.h
+@@ -47,7 +47,7 @@
+ /** Thread-safe read of current page index for syncing LEDs. */
+ uint8_t app_hello_get_page(app_hello_handle_t handle);
+ 
+-/** Thread-safe update of the 6-digit pairing code displayed on the Pairing page. */
++/** Show the pairing page with the issued code. An empty string closes it after binding. */
+ void app_hello_set_pairing_code(app_hello_handle_t handle, const char *formatted_code);
+ 
+ /** Thread-safe toast of current speaker volume percentage (e.g. 82) on the sub_line. */

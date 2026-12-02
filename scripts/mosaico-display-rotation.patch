@@ -1,0 +1,29 @@
+--- a/components/app_display/app_display.c
++++ b/components/app_display/app_display.c
+@@ -8,13 +8,16 @@
+ #include "sdkconfig.h"
+ 
+ static const char *TAG = "gsp_board";
++/* With the camera above the screen, the panel needs a 90-degree left turn. */
++static const bsp_display_rotation_t yami_rotation = BSP_DISPLAY_ROTATE_270;
+ 
+ static esp_err_t board_display_init(esp_display_present_target_config_t *out_target)
+ {
+     ESP_RETURN_ON_FALSE(out_target != NULL, ESP_ERR_INVALID_ARG, TAG,
+                         "present target is null");
+ 
+-    const bsp_display_config_t config = BSP_DISPLAY_DEFAULT_CONFIG();
++    bsp_display_config_t config = BSP_DISPLAY_DEFAULT_CONFIG();
++    config.rotation = yami_rotation;
+     esp_lcd_panel_handle_t panel = NULL;
+     ESP_RETURN_ON_ERROR(bsp_display_new(&config, &panel), TAG,
+                         "initialize CO5300");
+@@ -57,7 +60,7 @@
+ {
+     ESP_RETURN_ON_FALSE(out_touch != NULL, ESP_ERR_INVALID_ARG, TAG,
+                         "touch output is null");
+-    const esp_err_t err = bsp_touch_new(BSP_LCD_ROTATION_DEFAULT, out_touch);
++    const esp_err_t err = bsp_touch_new(yami_rotation, out_touch);
+     if (err != ESP_OK) {
+         ESP_LOGW(TAG, "touch unavailable (%s); continuing without it",
+                  esp_err_to_name(err));
