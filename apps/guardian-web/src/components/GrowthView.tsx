@@ -386,6 +386,21 @@ export function GrowthView({
             <CardDescription>隔天独立复练通过后自动解锁学习方法卡</CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-2.5">
+            {analytics?.emotion_barometer?.latest_parent_tip && (
+              <div className="rounded-lg border border-blue-200 bg-accent/50 p-3 text-xs text-accent-foreground">
+                <span className="font-medium">伴学建议：</span>
+                {analytics.emotion_barometer.latest_parent_tip}
+              </div>
+            )}
+            {(analytics?.habit_summary?.tasks || []).length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {(analytics?.habit_summary?.tasks || []).map((t) => (
+                  <Badge key={t.id} variant={t.done_today ? "success" : "secondary"}>
+                    {t.title} · 连续 {t.streak_days} 天
+                  </Badge>
+                ))}
+              </div>
+            )}
             {methodCards.map((m) => (
               <div
                 key={m.id}

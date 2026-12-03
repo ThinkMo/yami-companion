@@ -221,7 +221,7 @@ def export_family_bundle(
                 "cadence": t.cadence,
                 "status": t.status,
                 "streak_days": t.streak_days,
-                "last_done_date": t.last_done_date,
+                "last_completed_date": t.last_completed_date,
             }
             for t in custom_tasks
         ],
@@ -451,7 +451,7 @@ def import_family_bundle(
                 cadence=str(t.get("cadence") or "daily"),
                 status=str(t.get("status") or "active"),
                 streak_days=int(t.get("streak_days") or 0),
-                last_done_date=t.get("last_done_date"),
+                last_completed_date=t.get("last_completed_date") or t.get("last_done_date"),
             )
         )
         counts["custom_tasks"] += 1

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   BookOpen,
   Calendar as CalendarIcon,
@@ -38,6 +38,7 @@ import {
   apiFetch,
   type AssignmentItem,
   type CustomTaskItem,
+  type GrowthAnalytics,
   type PetSummary,
   type TodayResponse,
 } from "@/lib/api";
@@ -93,7 +94,30 @@ export function TodayView({
     return { y: parts[0] || new Date().getFullYear(), m: (parts[1] || 1) - 1 };
   });
 
-  const activeDateSet = useMemo(() => new Set<string>(activeDates || []), [activeDates]);
+  const [monthActiveDates, setMonthActiveDates] = useState<string[]>(activeDates || []);
+  useEffect(() => {
+    setMonthActiveDates(activeDates || []);
+  }, [activeDates]);
+
+  useEffect(() => {
+    if (!studentId) return;
+    const ym = `${calMonth.y}-${String(calMonth.m + 1).padStart(2, "0")}`;
+    apiFetch<GrowthAnalytics>(
+      `/v1/guardian/students/${studentId}/growth/analytics?month=${encodeURIComponent(ym)}`
+    )
+      .then((res) => {
+        if (res?.monthly_calendar?.days) {
+          setMonthActiveDates(
+            res.monthly_calendar.days
+              .filter((d) => (d.homework_total || 0) > 0 || d.has_activity)
+              .map((d) => d.date)
+          );
+        }
+      })
+      .catch(() => {});
+  }, [studentId, calMonth.y, calMonth.m]);
+
+  const activeDateSet = useMemo(() => new Set<string>(monthActiveDates), [monthActiveDates]);
 
   const calendarCells = useMemo(() => {
     const first = new Date(calMonth.y, calMonth.m, 1);
@@ -202,14 +226,16 @@ export function TodayView({
     }
   }
 
-  const assignments = today?.assignments || [];
+  const assignments = today?.stages?.homework ?? today?.assignments ?? [];
   const completedCount = assignments.filter((a) => a.completed).length;
   const todos = today?.needs_action || [];
   const reviews = today?.stages?.review || [];
   const previews = today?.stages?.preview || [];
   const classPerformances = today?.class_performances || [];
-  const timetableSubjects = today?.timetable?.subjects || [];
-  const timetableLabel = today?.timetable?.weekday_label || today?.timetable?.weekday_cn || "今日";
+  const todayClasses = today?.timetable?.today_classes || [];
+  const nextClasses = today?.timetable?.next_school_day_classes || [];
+  const nextDayLabel = today?.timetable?.next_school_day_label || "下一上学日";
+  const prepHints = today?.timetable?.prep_hints || [];
 
   async function verifyClassPerformance(gid: string) {
     try {
@@ -255,18 +281,35 @@ export function TodayView({
         </div>
 
         {/* Timetable Today Strip */}
-        {timetableSubjects.length > 0 && (
+        {(todayClasses.length > 0 || nextClasses.length > 0) && (
           <Card>
-            <CardContent className="p-4 flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground mr-1">
-                <BookOpen className="size-3.5 text-primary" />
-                {timetableLabel}课表
-              </span>
-              {timetableSubjects.map((sub, i) => (
-                <Badge key={`${sub}-${i}`} variant="secondary">
-                  {sub}
-                </Badge>
-              ))}
+            <CardContent className="p-4 flex flex-col gap-2">
+              {todayClasses.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground mr-1">
+                    <BookOpen className="size-3.5 text-primary" />
+                    今日课表
+                  </span>
+                  {todayClasses.map((sub, i) => (
+                    <Badge key={`tc-${sub}-${i}`} variant="secondary">
+                      {sub}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+              {nextClasses.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  <span>{nextDayLabel}课程：</span>
+                  {nextClasses.map((sub, i) => (
+                    <Badge key={`nc-${sub}-${i}`} variant="outline">
+                      {sub}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+              {prepHints.length > 0 && (
+                <p className="text-xs text-primary">{prepHints.join(" · ")}</p>
+              )}
             </CardContent>
           </Card>
         )}
@@ -305,9 +348,9 @@ export function TodayView({
                       <Badge variant={item.completed ? "secondary" : "accent"}>
                         {item.subject}
                       </Badge>
-                      {item.unit_title && (
+                      {(item.unit_label || item.unit_title) && (
                         <Badge variant="outline" className="text-muted-foreground">
-                          {item.unit_title}
+                          {item.unit_label || item.unit_title}
                         </Badge>
                       )}
                       {item.page_ref && (

@@ -177,10 +177,13 @@ export interface TodayResponse {
   needs_action: AssignmentItem[];
   day_notices?: AssignmentItem[];
   timetable?: {
-    weekday?: number;
-    weekday_label?: string;
-    weekday_cn?: string;
-    subjects?: string[];
+    has_timetable?: boolean;
+    today_weekday?: number;
+    today_classes?: string[];
+    next_school_day_label?: string;
+    next_school_day_classes?: string[];
+    priority_subjects?: string[];
+    prep_hints?: string[];
   };
   stages?: {
     review?: Array<{
@@ -279,6 +282,15 @@ export interface GrowthAnalytics {
     max_streak_days?: number;
     active_task_count?: number;
     done_today_count?: number;
+    tasks?: Array<{
+      id: string;
+      title: string;
+      cadence: string;
+      status: string;
+      streak_days: number;
+      scheduled_today: boolean;
+      done_today: boolean;
+    }>;
   };
   curriculum_progress?: CurriculumSubjectProgress[];
   teacher_praise_board?: {
@@ -298,6 +310,7 @@ export interface GrowthAnalytics {
   emotion_barometer?: {
     highest_risk?: string;
     disclaimer?: string;
+    latest_parent_tip?: string;
     recent_signals?: Array<{
       id?: string;
       risk_level?: string;
