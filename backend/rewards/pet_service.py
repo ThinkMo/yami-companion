@@ -17,6 +17,7 @@ JOY_ACTIVE_MINUTES: float = 15.0
 
 TASK_COIN_REWARDS: dict[str, int] = {
     "homework_complete": 20,
+    "custom_task_complete": 15,
     "dictation_complete": 20,
     "photo_submission": 20,
     "photo_question": 15,

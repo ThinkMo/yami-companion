@@ -478,23 +478,39 @@ def update_custom_task(
         t.cadence = body.cadence
     if body.status is not None:
         t.status = body.status
+    pet_coins_gained = 0
     if body.done_today is not None:
         if not task_scheduled(t, day, zone):
             db.rollback()
             raise HTTPException(status_code=409, detail="custom_task_not_scheduled_today")
+        from backend.rewards.pet_service import TASK_COIN_REWARDS, get_or_create_pet, grant_pet_coins
+
+        reward_amt = TASK_COIN_REWARDS["custom_task_complete"]
         if body.done_today and t.last_completed_date != today_iso:
             db.add(TaskCheckin(task_id=t.id, study_day=today_iso,
                                previous_date=t.last_completed_date, previous_streak=t.streak_days or 0))
             t.streak_days = current_streak(t, day) + 1
             t.last_completed_date = today_iso
+            grant_pet_coins(
+                db,
+                family_id=x_family_id,
+                student_id=student_id,
+                amount=reward_amt,
+                reason=f"完成自定义任务：{t.title}",
+            )
+            pet_coins_gained = reward_amt
         elif not body.done_today and t.last_completed_date == today_iso:
             entry = db.get(TaskCheckin, (t.id, today_iso))
             t.last_completed_date = entry.previous_date if entry else None
             t.streak_days = entry.previous_streak if entry else 0
             if entry:
                 db.delete(entry)
+            pet = get_or_create_pet(db, family_id=x_family_id, student_id=student_id)
+            pet.coins = max(0, int(pet.coins or 0) - reward_amt)
     db.commit()
-    return _serialize_custom_task(t, day, zone)
+    out = _serialize_custom_task(t, day, zone)
+    out["pet_coins_gained"] = pet_coins_gained
+    return out
 
 
 @router.delete("/students/{student_id}/custom-tasks/{task_id}")

@@ -212,10 +212,18 @@ export function TodayView({
 
   async function toggleCustomTask(id: string, doneToday: boolean) {
     try {
-      await apiFetch(`/v1/guardian/students/${studentId}/custom-tasks/${id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ done_today: !doneToday }),
-      });
+      const res = await apiFetch<{ pet_coins_gained?: number }>(
+        `/v1/guardian/students/${studentId}/custom-tasks/${id}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ done_today: !doneToday }),
+        }
+      );
+      if (!doneToday && res?.pet_coins_gained) {
+        onToast(`打卡完成，宠粮币 +${res.pet_coins_gained}！`);
+      } else if (doneToday) {
+        onToast("已取消今日打卡");
+      }
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "更新失败", "err");
