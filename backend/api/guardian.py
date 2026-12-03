@@ -332,6 +332,16 @@ def guardian_today(
         for r in class_perf_rows
     ]
 
+    from backend.services.timetable import build_today_timetable_context
+
+    timetable_ctx = build_today_timetable_context(
+        db,
+        family_id=x_family_id,
+        student_id=student_id,
+        assignments=today_asgs,
+        view_date=view_day,
+    )
+
     return {
         "student_id": data.student_id,
         "student_name": data.student_name,
@@ -348,6 +358,7 @@ def guardian_today(
         "needs_action": needs_action,
         "assignments": today_asgs,
         "past_assignments": past_asgs,
+        "timetable": timetable_ctx,
         "stages": {
             "review": review_items,
             "homework": homework_items,
@@ -1478,3 +1489,147 @@ def guardian_import_family_bundle(
         return import_family_bundle(db, x_family_id, bundle)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/students/{student_id}/timetable")
+def guardian_get_timetable(
+    student_id: str,
+    x_family_id: str = Depends(get_current_family_id),
+    db: Session = Depends(get_db),
+):
+    from backend.services.timetable import get_timetable
+
+    try:
+        return get_timetable(db, x_family_id, student_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.put("/students/{student_id}/timetable")
+def guardian_save_timetable(
+    student_id: str,
+    body: dict = Body(...),
+    x_family_id: str = Depends(get_current_family_id),
+    db: Session = Depends(get_db),
+):
+    from backend.services.timetable import save_timetable
+
+    try:
+        return save_timetable(
+            db,
+            family_id=x_family_id,
+            student_id=student_id,
+            schedule=body.get("schedule") if isinstance(body.get("schedule"), dict) else body,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.get("/routines")
+def guardian_list_routines(
+    x_family_id: str = Depends(get_current_family_id),
+    db: Session = Depends(get_db),
+):
+    from backend.services.routines import list_routines
+
+    return list_routines(db, x_family_id)
+
+
+@router.post("/routines")
+def guardian_create_routine(
+    body: dict = Body(...),
+    x_family_id: str = Depends(get_current_family_id),
+    db: Session = Depends(get_db),
+):
+    from backend.services.routines import create_routine
+
+    try:
+        return create_routine(
+            db,
+            family_id=x_family_id,
+            title=str(body.get("title") or ""),
+            time_hhmm=str(body.get("time_hhmm") or ""),
+            student_id=body.get("student_id") or None,
+            spoken_text=str(body.get("spoken_text") or ""),
+            days_of_week=body.get("days_of_week"),
+            once_date=body.get("once_date"),
+            notify_dingtalk=bool(body.get("notify_dingtalk", True)),
+            notify_mosaico=bool(body.get("notify_mosaico", True)),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.patch("/routines/{routine_id}")
+def guardian_update_routine(
+    routine_id: str,
+    body: dict = Body(...),
+    x_family_id: str = Depends(get_current_family_id),
+    db: Session = Depends(get_db),
+):
+    from backend.services.routines import update_routine
+
+    try:
+        return update_routine(db, family_id=x_family_id, routine_id=routine_id, patch=body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.delete("/routines/{routine_id}")
+def guardian_delete_routine(
+    routine_id: str,
+    x_family_id: str = Depends(get_current_family_id),
+    db: Session = Depends(get_db),
+):
+    from backend.services.routines import delete_routine
+
+    try:
+        delete_routine(db, family_id=x_family_id, routine_id=routine_id)
+        return {"deleted": True, "id": routine_id}
+    except PermissionError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/students/{student_id}/unit-exams")
+def guardian_list_unit_exams(
+    student_id: str,
+    x_family_id: str = Depends(get_current_family_id),
+    db: Session = Depends(get_db),
+):
+    from backend.services.unit_mastery import list_unit_mastery
+
+    stu = db.get(Student, student_id)
+    if stu is None or stu.family_id != x_family_id:
+        raise HTTPException(status_code=403, detail="student_outside_family")
+    return list_unit_mastery(db, x_family_id, student_id)
+
+
+@router.post("/students/{student_id}/unit-exams")
+def guardian_record_unit_exam(
+    student_id: str,
+    body: dict = Body(...),
+    x_family_id: str = Depends(get_current_family_id),
+    db: Session = Depends(get_db),
+):
+    from backend.services.unit_mastery import record_unit_exam_result
+
+    try:
+        return record_unit_exam_result(
+            db,
+            family_id=x_family_id,
+            student_id=student_id,
+            subject=str(body.get("subject") or "数学"),
+            unit_index=int(body.get("unit_index") or 1),
+            unit_title=str(body.get("unit_title") or ""),
+            score=int(body["score"]) if body.get("score") is not None else None,
+            max_score=int(body.get("max_score") or 100),
+            weak_points=body.get("weak_points") if isinstance(body.get("weak_points"), list) else [],
+            summary=str(body.get("summary") or ""),
+            source_kind=str(body.get("source_kind") or "parent_manual"),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc

@@ -241,6 +241,17 @@ def upsert_learning_task(
             published_at=now,
         )
     )
+    from backend.services.unit_mastery import track_unit_progress_from_task
+
+    track_unit_progress_from_task(
+        db,
+        family_id=family_id,
+        student_id=student_id,
+        subject=clean_subj,
+        content=clean_content,
+        page_ref=clean_pref,
+        commit=False,
+    )
     if commit:
         db.commit()
     else:

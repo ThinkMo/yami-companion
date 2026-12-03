@@ -422,8 +422,35 @@ def build_growth_analytics(
                     statuses.add("practiced" if state == "mastered" and not unit_match else state)
                     if detail not in evidence:
                         evidence.append(detail)
-            if "mastered" in statuses:
-                st, st_cn = "mastered", "有单元独立复练证据"
+            from backend.models import UnitMasteryRecord
+
+            um_row = db.scalar(
+                select(UnitMasteryRecord).where(
+                    UnitMasteryRecord.family_id == family_id,
+                    UnitMasteryRecord.student_id == student_id,
+                    UnitMasteryRecord.subject_key == sub["subject_key"],
+                    UnitMasteryRecord.unit_index == u["unit_index"],
+                )
+            )
+            exam_score = None
+            weak_points: list[str] = []
+            if um_row is not None:
+                exam_score = um_row.score
+                weak_points = list(um_row.weak_points or [])
+                if um_row.summary and um_row.summary not in evidence:
+                    evidence.insert(0, um_row.summary)
+                if um_row.mastery_level == "mastered":
+                    statuses.add("mastered")
+                elif um_row.mastery_level == "needs_review":
+                    statuses.add("needs_review")
+                else:
+                    statuses.add("in_progress")
+
+            if "needs_review" in statuses:
+                st, st_cn = "needs_review", f"待巩固（卷面 {exam_score}分）" if exam_score is not None else "待巩固"
+                active_cnt += 1
+            elif "mastered" in statuses:
+                st, st_cn = "mastered", f"已掌握（卷面 {exam_score}分）" if exam_score is not None else "有单元独立复练证据"
                 mastered_cnt += 1
             elif "practiced" in statuses:
                 st, st_cn = "practiced", "已练习"
@@ -440,6 +467,8 @@ def build_growth_analytics(
                     "lessons": u["lessons"],
                     "status": st,
                     "status_cn": st_cn,
+                    "score": exam_score,
+                    "weak_points": weak_points,
                     "evidence": evidence,
                 }
             )

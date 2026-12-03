@@ -38,6 +38,9 @@ SYSTEM_PROMPT = """你是「芽米伴学」家长端智能管家，正在钉钉�
   "actions": [
     {"type": "add_assignment", "subject": "数学/语文/英语/科学/其他", "content": "具体作业内容", "page_ref": "如P44或空", "submission_mode": "paper_next_day|dingtalk_online|none"},
     {"type": "revise_assignment", "subject": "数学/语文/英语/科学/其他", "content": "更正后的完整作业内容", "page_ref": "如P44或空"},
+    {"type": "record_unit_exam", "subject": "数学/语文/英语/科学", "unit_index": 3, "unit_title": "第3单元", "score": 92, "max_score": 100, "weak_points": ["具体错题/薄弱知识点"], "summary": "简短卷面掌握点评"},
+    {"type": "set_timetable", "schedule": {"1": ["语文","数学","英语"], "2": ["数学","语文","体育"]}},
+    {"type": "create_routine", "title": "下午接元宝放学", "time_hhmm": "17:10", "days_of_week": [1,2,3,4,5], "notify_dingtalk": true, "notify_mosaico": true},
     {"type": "add_todo", "subject": "家校通知", "content": "需家长签字/确认/回执的事项详情"},
     {"type": "add_praise", "subject": "数学/语文/英语/综合", "teacher_name": "如王老师", "title": "表扬主题", "content": "老师表扬或课堂表现原文"},
     {"type": "start_dictation", "utterance": "如：听写第3单元第4课组词"},
@@ -48,10 +51,13 @@ SYSTEM_PROMPT = """你是「芽米伴学」家长端智能管家，正在钉钉�
 规则：
 1. 若图片或文字包含黑板各科作业（如语文/数学/英语），每个学科拆成独立的 add_assignment；空白栏不要生成。
 2. 若老师对今天已布置的某科作业发出更正/删减/修改（如“更正：第5题不做”“改为第43页”），生成 revise_assignment 覆盖更新今天该科作业。
-3. 若包含【需签字】家长会通知、回执、缴费、带物品等需要家长处理的家校通知，生成 add_todo（会进入家长端「待办」）。
-4. 若包含老师点名表扬或课堂表现反馈，生成 add_praise（会进入「教师表扬看板」）。
-5. 若消息仅为无关闲聊、表情包、刷卡或纯查询，actions 置为空数组 []。
-6. 若家长明确要求清空旧作业/演示作业，生成 clear_assignments。
+3. 若图片是单元测验卷/试卷/练习卷成绩与错题，生成 record_unit_exam，提取学科、单元号、分数、具体错题薄弱点（weak_points），自动更新单元掌握进度并生成次日巩固。
+4. 若图片或文字是课程表，生成 set_timetable（键为"1"到"5"或"7"，值为每天课程列表）。
+5. 若家长要求设置每天/工作日固定时间提醒（如接送、练琴、收拾书包），生成 create_routine。
+6. 若包含【需签字】家长会通知、回执、缴费、带物品等需要家长处理的家校通知，生成 add_todo（会进入家长端「待办」）。
+7. 若包含老师点名表扬或课堂表现反馈，生成 add_praise（会进入「教师表扬看板」）。
+8. 若消息仅为无关闲聊、表情包、刷卡或纯查询，actions 置为空数组 []。
+9. 若家长明确要求清空旧作业/演示作业，生成 clear_assignments。
 """
 
 
@@ -349,7 +355,7 @@ def run_dingtalk_agent_turn(
         if not isinstance(act, dict):
             continue
         atype = act.get("type")
-        if import_only and atype not in {"add_assignment", "revise_assignment", "add_todo", "add_praise"}:
+        if import_only and atype not in {"add_assignment", "revise_assignment", "record_unit_exam", "set_timetable", "add_todo", "add_praise"}:
             continue
         if atype == "clear_assignments":
             for a in existing_asgs:
@@ -430,6 +436,62 @@ def run_dingtalk_agent_turn(
                 )
             )
             executed.append(f"录入作业：{subj} · {content}")
+            from backend.services.unit_mastery import track_unit_progress_from_task
+
+            track_unit_progress_from_task(
+                db,
+                family_id=family_id,
+                student_id=student.id,
+                subject=subj,
+                content=content,
+                page_ref=pref,
+                commit=False,
+            )
+        elif atype == "record_unit_exam":
+            from backend.services.unit_mastery import record_unit_exam_result
+
+            ex = record_unit_exam_result(
+                db,
+                family_id=family_id,
+                student_id=student.id,
+                subject=str(act.get("subject") or teacher_subject),
+                unit_index=int(act.get("unit_index") or 1),
+                unit_title=str(act.get("unit_title") or ""),
+                score=int(act["score"]) if act.get("score") is not None else None,
+                max_score=int(act.get("max_score") or 100),
+                weak_points=act.get("weak_points") if isinstance(act.get("weak_points"), list) else [],
+                summary=str(act.get("summary") or ""),
+                source_kind="exam_photo" if image_bytes else "parent_manual",
+                commit=False,
+            )
+            executed.append(
+                f"记录单元卷：{ex['subject']}·{ex['unit_title']}（{ex['mastery_level']}，生成 {ex['queued_review_items']} 条巩固）"
+            )
+        elif atype == "set_timetable":
+            from backend.services.timetable import save_timetable
+
+            sched = act.get("schedule")
+            if isinstance(sched, dict) and sched:
+                save_timetable(db, family_id=family_id, student_id=student.id, schedule=sched, commit=False)
+                executed.append(f"已更新课表（{len(sched)} 天）")
+        elif atype == "create_routine":
+            from backend.services.routines import create_routine
+
+            r_title = str(act.get("title") or "").strip()
+            r_time = str(act.get("time_hhmm") or "").strip()
+            if r_title and r_time:
+                rtn = create_routine(
+                    db,
+                    family_id=family_id,
+                    student_id=student.id,
+                    title=r_title,
+                    time_hhmm=r_time,
+                    days_of_week=act.get("days_of_week") if isinstance(act.get("days_of_week"), list) else [1, 2, 3, 4, 5],
+                    notify_dingtalk=bool(act.get("notify_dingtalk", True)),
+                    notify_mosaico=bool(act.get("notify_mosaico", True)),
+                    commit=False,
+                )
+                executed.append(f"已创建定时提醒：{rtn['time_hhmm']} · {rtn['title']}")
         elif atype == "add_todo":
             content = str(act.get("content") or "").strip()
             if not content:

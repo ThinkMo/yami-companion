@@ -13,6 +13,7 @@ from backend.db import SessionLocal, init_db
 from backend.memory.graphiti_client import GraphitiStore, GraphitiUnavailableError, create_graphiti_store
 from backend.memory.service import process_memory_outbox, reconcile_graphiti, run_retention_cleanup
 from backend.reminders.service import deliver_deferred_notifications
+from backend.services.routines import evaluate_due_routines
 from backend.models import Student
 
 logger = logging.getLogger("yami.worker")
@@ -48,6 +49,8 @@ def run_worker_tick(
             logger.warning("Graphiti temporarily unavailable during outbox projection: %s", exc)
 
         stats["notifications_delivered"] = deliver_deferred_notifications(db, now=now)
+        routine_res = evaluate_due_routines(db, now=now)
+        stats["routines_fired"] = routine_res["fired"]
 
         if run_maintenance:
             ret = run_retention_cleanup(db, now=now)

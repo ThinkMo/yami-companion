@@ -532,3 +532,56 @@ class TaskCheckin(Base):
     study_day: Mapped[str] = mapped_column(String(10), primary_key=True)
     previous_date: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
     previous_streak: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class StudentTimetable(Base):
+    """Weekly class timetable per student (weekday '1'..'7' -> list of subject names)."""
+
+    __tablename__ = "student_timetables"
+
+    student_id: Mapped[str] = mapped_column(ForeignKey("students.id", ondelete="CASCADE"), primary_key=True)
+    family_id: Mapped[str] = mapped_column(ForeignKey("families.id", ondelete="CASCADE"), index=True)
+    schedule: Mapped[dict] = mapped_column(JSON, default=dict)  # {"1": ["语文","数学",...], ...}
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class ScheduledRoutine(Base):
+    """Recurring or one-shot scheduled reminder dispatched to DingTalk and/or Mosaico voice."""
+
+    __tablename__ = "scheduled_routines"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    family_id: Mapped[str] = mapped_column(ForeignKey("families.id", ondelete="CASCADE"), index=True)
+    student_id: Mapped[Optional[str]] = mapped_column(ForeignKey("students.id", ondelete="SET NULL"), nullable=True, index=True)
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    spoken_text: Mapped[str] = mapped_column(Text, default="")
+    time_hhmm: Mapped[str] = mapped_column(String(8), nullable=False)  # "17:10" in family local TZ
+    days_of_week: Mapped[list] = mapped_column(JSON, default=lambda: [1, 2, 3, 4, 5])  # 1=Mon..7=Sun
+    once_date: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)  # YYYY-MM-DD for one-shot
+    notify_dingtalk: Mapped[bool] = mapped_column(Boolean, default=True)
+    notify_mosaico: Mapped[bool] = mapped_column(Boolean, default=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    last_fired_date: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)  # YYYY-MM-DD
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class UnitMasteryRecord(Base):
+    """Evidence-backed curriculum unit progress & unit exam paper mastery tracking."""
+
+    __tablename__ = "unit_mastery_records"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    family_id: Mapped[str] = mapped_column(ForeignKey("families.id", ondelete="CASCADE"), index=True)
+    student_id: Mapped[str] = mapped_column(ForeignKey("students.id", ondelete="CASCADE"), index=True)
+    subject_key: Mapped[str] = mapped_column(String(24), nullable=False, index=True)  # chinese|math|english|science
+    unit_index: Mapped[int] = mapped_column(Integer, nullable=False)  # 1-based unit number
+    unit_title: Mapped[str] = mapped_column(String(120), default="")
+    score: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    max_score: Mapped[int] = mapped_column(Integer, default=100)
+    mastery_level: Mapped[str] = mapped_column(String(24), default="in_progress")  # in_progress|needs_review|mastered
+    weak_points: Mapped[list] = mapped_column(JSON, default=list)
+    summary: Mapped[str] = mapped_column(Text, default="")
+    source_kind: Mapped[str] = mapped_column(String(32), default="homework_auto")  # homework_auto|exam_photo|parent_manual
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

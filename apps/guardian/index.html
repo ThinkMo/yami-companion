@@ -1450,6 +1450,14 @@
           <span id="sync-text">正在同步今日作业…</span>
         </div>
 
+        <div id="today-timetable-strip" class="md-card md-card-tonal" hidden style="padding: 12px 14px; gap: 6px;">
+          <div class="asg-header">
+            <strong class="title-md" style="font-size: 0.9rem;">课表与明日书包提醒</strong>
+            <span id="today-timetable-badge" class="badge badge-primary"></span>
+          </div>
+          <div id="today-timetable-hints" class="body-sm"></div>
+        </div>
+
         <!-- 1. 今日作业 -->
         <div style="display: grid; gap: 12px;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
@@ -1968,6 +1976,46 @@
         <div class="md-card" style="gap: 12px;">
           <div class="asg-header">
             <div>
+              <h2 class="title-md">每周课表录入</h2>
+              <p class="body-sm">录入周一至周五课程（逗号分隔），系统将自动结合今日作业提示明日优先完成科目与书包准备。</p>
+            </div>
+          </div>
+          <div style="display: grid; gap: 8px;">
+            <div class="input-row"><label class="field-label" style="min-width:44px;">周一</label><input id="tt-day-1" class="md-input" placeholder="语文, 数学, 英语, 体育, 美术" /></div>
+            <div class="input-row"><label class="field-label" style="min-width:44px;">周二</label><input id="tt-day-2" class="md-input" placeholder="数学, 语文, 科学, 音乐" /></div>
+            <div class="input-row"><label class="field-label" style="min-width:44px;">周三</label><input id="tt-day-3" class="md-input" placeholder="语文, 数学, 英语, 体育" /></div>
+            <div class="input-row"><label class="field-label" style="min-width:44px;">周四</label><input id="tt-day-4" class="md-input" placeholder="数学, 语文, 科学, 美术" /></div>
+            <div class="input-row"><label class="field-label" style="min-width:44px;">周五</label><input id="tt-day-5" class="md-input" placeholder="语文, 数学, 英语, 体育, 班会" /></div>
+          </div>
+          <div class="badge-row">
+            <button type="button" class="btn btn-filled btn-sm" onclick="saveStudentTimetable()">保存课表</button>
+          </div>
+        </div>
+
+        <div class="md-card" style="gap: 12px;">
+          <div class="asg-header">
+            <div>
+              <h2 class="title-md">定时任务与双通道提醒</h2>
+              <p class="body-sm">支持接送、收拾书包、练琴等固定时间提醒，同时推送钉钉家庭群与 Mosaico 桌宠语音播报。</p>
+            </div>
+          </div>
+          <form style="display: grid; gap: 10px;" onsubmit="addScheduledRoutine(event)">
+            <div class="input-row">
+              <input id="rtn-time" class="md-input" type="time" value="17:10" style="max-width: 130px;" required />
+              <input id="rtn-title" class="md-input" type="text" placeholder="例如：去校门口接元宝放学" required minlength="2" />
+              <button type="submit" class="btn btn-filled btn-sm">添加定时提醒</button>
+            </div>
+            <div class="badge-row">
+              <label class="body-sm"><input type="checkbox" id="rtn-dt" checked /> 钉钉通知</label>
+              <label class="body-sm"><input type="checkbox" id="rtn-hw" checked /> Mosaico 语音播报</label>
+            </div>
+          </form>
+          <div id="routines-list" style="display: grid; gap: 8px;"></div>
+        </div>
+
+        <div class="md-card" style="gap: 12px;">
+          <div class="asg-header">
+            <div>
               <h2 class="title-md">后端运行模式与数据迁移</h2>
               <p class="body-sm" id="backend-profile-desc">正在检测当前后端模式…</p>
             </div>
@@ -2197,6 +2245,91 @@
         showSnackbar(`导入失败：${err.message}`);
       } finally {
         if (event?.target) event.target.value = '';
+      }
+    }
+
+    async function loadStudentTimetable() {
+      if (!currentStudent) return;
+      try {
+        const res = await api(`/v1/guardian/students/${currentStudent}/timetable`);
+        const sched = res.schedule || {};
+        for (let d = 1; d <= 5; d++) {
+          const el = document.getElementById(`tt-day-${d}`);
+          if (el) el.value = (sched[String(d)] || []).join(', ');
+        }
+      } catch (_) {}
+    }
+
+    async function saveStudentTimetable() {
+      if (!currentStudent) return;
+      const schedule = {};
+      for (let d = 1; d <= 5; d++) {
+        const el = document.getElementById(`tt-day-${d}`);
+        if (el && el.value.trim()) schedule[String(d)] = el.value.trim();
+      }
+      try {
+        await api(`/v1/guardian/students/${currentStudent}/timetable`, {
+          method: 'PUT',
+          body: JSON.stringify({ schedule }),
+        });
+        showSnackbar('课表已保存，将在「今日」页结合明日课程提示作业与书包准备');
+      } catch (err) {
+        if (err instanceof StaleContext) return;
+        showSnackbar(`保存课表失败：${err.message}`);
+      }
+    }
+
+    async function loadScheduledRoutines() {
+      const box = document.getElementById('routines-list');
+      if (!box) return;
+      try {
+        const rows = await api('/v1/guardian/routines');
+        box.innerHTML = rows.length
+          ? rows.map(r => `
+              <div class="md-card md-card-tonal" style="padding: 10px 12px; display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                <div>
+                  <strong>${escapeHtml(r.time_hhmm)} · ${escapeHtml(r.title)}</strong>
+                  <div class="body-sm">${r.notify_dingtalk ? '钉钉通知' : ''}${r.notify_dingtalk && r.notify_mosaico ? ' + ' : ''}${r.notify_mosaico ? 'Mosaico 播报' : ''}</div>
+                </div>
+                <button type="button" class="btn btn-text btn-sm" onclick="removeScheduledRoutine('${escapeHtml(r.id)}')">删除</button>
+              </div>`).join('')
+          : '<p class="body-sm">暂未设置定时提醒（如接送、收拾书包、练琴）。</p>';
+      } catch (_) {}
+    }
+
+    async function addScheduledRoutine(event) {
+      event.preventDefault();
+      const time_hhmm = document.getElementById('rtn-time')?.value || '17:10';
+      const title = (document.getElementById('rtn-title')?.value || '').trim();
+      if (title.length < 2) return;
+      try {
+        await api('/v1/guardian/routines', {
+          method: 'POST',
+          body: JSON.stringify({
+            student_id: currentStudent || null,
+            title,
+            time_hhmm,
+            notify_dingtalk: !!document.getElementById('rtn-dt')?.checked,
+            notify_mosaico: !!document.getElementById('rtn-hw')?.checked,
+          }),
+        });
+        document.getElementById('rtn-title').value = '';
+        showSnackbar(`已添加定时提醒：${time_hhmm} · ${title}`);
+        await loadScheduledRoutines();
+      } catch (err) {
+        if (err instanceof StaleContext) return;
+        showSnackbar(`添加失败：${err.message}`);
+      }
+    }
+
+    async function removeScheduledRoutine(id) {
+      try {
+        await api(`/v1/guardian/routines/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        showSnackbar('已删除定时提醒');
+        await loadScheduledRoutines();
+      } catch (err) {
+        if (err instanceof StaleContext) return;
+        showSnackbar(`删除失败：${err.message}`);
       }
     }
 
@@ -2453,7 +2586,7 @@
       if (tab === 'today') loadToday();
       if (tab === 'growth') { loadGrowthAnalytics(); runAction(loadGrowth()); runAction(loadMemories()); loadConversations(); }
       if (tab === 'skills') { loadStudentSkills(); runAction(loadDictations()); }
-      if (tab === 'settings') { refreshAuthStatus(); loadWebhookSettings(); loadGuardianPet(); loadCustomTasks(); loadBackendCapabilities(); }
+      if (tab === 'settings') { refreshAuthStatus(); loadWebhookSettings(); loadGuardianPet(); loadCustomTasks(); loadBackendCapabilities(); loadStudentTimetable(); loadScheduledRoutines(); }
     }
 
     function renderCurriculumSubject(subKey) {
@@ -3131,6 +3264,17 @@
         const hwDone = data.assignments.filter(a => a.completed).length;
         const hwProg = document.getElementById('today-hw-progress');
         if (hwProg) hwProg.textContent = `${hwDone}/${data.assignments.length} 已完成`;
+        const ttStrip = document.getElementById('today-timetable-strip');
+        const tt = data.timetable;
+        if (ttStrip && tt && tt.has_timetable) {
+          ttStrip.hidden = false;
+          const ttBadge = document.getElementById('today-timetable-badge');
+          if (ttBadge) ttBadge.textContent = `${tt.next_school_day_label}课程：${(tt.next_school_day_classes || []).join(' · ') || '无'}`;
+          const ttHints = document.getElementById('today-timetable-hints');
+          if (ttHints) ttHints.textContent = (tt.prep_hints || []).join(' ') || `今日课程：${(tt.today_classes || []).join(' · ')}`;
+        } else if (ttStrip) {
+          ttStrip.hidden = true;
+        }
         const list = document.getElementById('assignments-list');
         list.innerHTML = data.assignments.length
           ? data.assignments.map(renderAsgCard).join('')
