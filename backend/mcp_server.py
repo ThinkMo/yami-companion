@@ -119,6 +119,23 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "yami_capture_device_photo",
+        "description": "Foundational Camera Tool: trigger Mosaico V4L2 camera capture (requires camera_consent) and return the local JPEG path for WorkBuddy's multimodal model to inspect.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "student_id": {"type": "string"},
+                "family_id": {"type": "string"},
+                "purpose": {
+                    "type": "string",
+                    "enum": ["question", "desk_check", "submission", "raw"],
+                    "default": "desk_check",
+                },
+                "timeout_seconds": {"type": "number", "default": 10.0},
+            },
+        },
+    },
+    {
         "name": "yami_export_family_bundle",
         "description": "Export a portable JSON migration bundle for moving family data between local WorkBuddy and Cloud SaaS.",
         "inputSchema": {
@@ -268,6 +285,42 @@ def dispatch_tool_call(db: Session, name: str, arguments: dict[str, Any]) -> dic
             "habit_summary": ga.get("habit_summary"),
             "emotion_barometer": ga.get("emotion_barometer"),
             "teacher_praise_total": (ga.get("teacher_praise_board") or {}).get("total_count", 0),
+        }
+
+    if name == "yami_capture_device_photo":
+        from backend.services.camera_tool import capture_device_photo, save_temp_capture_file
+
+        fid, stu = _resolve_family_and_student(db, arguments.get("family_id"), arguments.get("student_id"))
+        purpose = str(arguments.get("purpose") or "desk_check").strip()
+        if purpose not in ("question", "desk_check", "submission", "raw"):
+            purpose = "desk_check"
+        timeout_sec = float(arguments.get("timeout_seconds") or 10.0)
+        cap = capture_device_photo(
+            db,
+            family_id=fid,
+            student_id=stu.id,
+            purpose=purpose,  # type: ignore[arg-type]
+            timeout_seconds=timeout_sec,
+        )
+        if not cap.ok:
+            return {
+                "captured": False,
+                "req_id": cap.req_id,
+                "student_id": stu.id,
+                "student_name": stu.name,
+                "error": cap.error,
+            }
+        img_path = save_temp_capture_file(cap.req_id, cap.image_bytes, cap.mime_type)
+        return {
+            "captured": True,
+            "req_id": cap.req_id,
+            "student_id": stu.id,
+            "student_name": stu.name,
+            "purpose": purpose,
+            "image_path": str(img_path),
+            "mime_type": cap.mime_type,
+            "bytes": len(cap.image_bytes),
+            "captured_at": cap.captured_at,
         }
 
     if name == "yami_export_family_bundle":

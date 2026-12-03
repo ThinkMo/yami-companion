@@ -258,6 +258,28 @@ def _build_tool_schemas_chat() -> list[dict[str, Any]]:
         {
             "type": "function",
             "function": {
+                "name": "capture_device_photo",
+                "description": "基础拍照工具：触发 Mosaico 摄像头按需抓拍（需家长已开启摄像头授权）。孩子说'帮我看看这道题'、'拍一下这道题'时传 purpose='question'；拍照留证作业传 purpose='submission'；查看书桌学习状态传 purpose='desk_check'。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "purpose": {
+                            "type": "string",
+                            "enum": ["question", "submission", "desk_check"],
+                            "description": "拍照用途：question(拍题启发) / submission(作业留证) / desk_check(查看书桌)",
+                        },
+                        "hint": {
+                            "type": "string",
+                            "description": "孩子对题目的口头补充说明（可选）",
+                        },
+                    },
+                    "required": ["purpose"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "start_curriculum_dictation",
                 "description": "按孩子的年级和教材版本检索词库，启动语音听写（如：听写第3单元第4课组词）。",
                 "parameters": {
@@ -471,6 +493,77 @@ class YamiAgentHarness:
         name: str,
         arguments: dict[str, Any],
     ) -> dict[str, Any]:
+        if name == "capture_device_photo":
+            from backend.providers import get_llm_provider
+            from backend.services.camera_tool import capture_device_photo
+
+            purpose = str(arguments.get("purpose") or "question").strip()
+            if purpose not in ("question", "submission", "desk_check", "raw"):
+                purpose = "question"
+            hint = str(arguments.get("hint") or "").strip()
+            timeout_sec = float(arguments.get("timeout_seconds") or 8.0)
+            cap = capture_device_photo(
+                db,
+                family_id=family_id,
+                student_id=student_id,
+                purpose=purpose,  # type: ignore[arg-type]
+                timeout_seconds=timeout_sec,
+            )
+            if cap.error == "camera_consent_required":
+                return {
+                    "allowed": False,
+                    "captured": False,
+                    "error": "camera_consent_required",
+                    "message": "摄像头授权尚未开启，请先在家长端设置中打开摄像头授权。",
+                }
+            if not cap.ok:
+                return {
+                    "allowed": True,
+                    "captured": False,
+                    "req_id": cap.req_id,
+                    "error": cap.error,
+                    "message": "已向桌宠发送拍照请求，请把作业本对准镜头，也可以在专注页短按左键拍照。",
+                }
+            if purpose == "question":
+                stu = db.get(Student, student_id)
+                stu_name = stu.name if stu else "小朋友"
+                sys_prompt = (
+                    f"你是小学三四年级孩子{stu_name}的作业伙伴「芽米」。"
+                    "请看这张纸面作业照片，只给1句不超过35字的温和苏格拉底第一步思路提示，"
+                    "绝对不要直接说出最终答案或完整算式。"
+                )
+                user_prompt = f"孩子提问：{hint or '这道题不太会，帮我看看第一步怎么想'}"
+                hint_text = ""
+                try:
+                    llm = get_llm_provider()
+                    if llm.is_configured():
+                        hint_text, _ = llm.vision_analyze(
+                            cap.image_bytes, cap.mime_type, sys_prompt, user_prompt, max_tokens=96
+                        )
+                except Exception:
+                    hint_text = ""
+                if not hint_text:
+                    hint_text = "题目拍清楚啦！我们先圈出题里的已知条件，你想先算哪一步呢？"
+                safety_out = self.safety.check_output(hint_text, allow_direct_answer=False)
+                final_hint = hint_text if safety_out.allowed else safety_out.replacement_text
+                return {
+                    "allowed": True,
+                    "captured": True,
+                    "req_id": cap.req_id,
+                    "purpose": purpose,
+                    "hint_text": final_hint,
+                    "message": final_hint,
+                }
+            return {
+                "allowed": True,
+                "captured": True,
+                "req_id": cap.req_id,
+                "purpose": purpose,
+                "captured_at": cap.captured_at,
+                "bytes": len(cap.image_bytes),
+                "message": "已拍照完成。",
+            }
+
         if name == "check_student_at_desk":
             stu = db.get(Student, student_id)
             if stu is None or not stu.camera_consent:

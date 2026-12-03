@@ -1,0 +1,75 @@
+--- a/main/yami_audio.c
++++ b/main/yami_audio.c
+@@ -545,6 +545,8 @@
+     esp_http_client_cleanup(client);
+ }
+ 
++static void upload_camera_tool_photo(const char *req_id);
++
+ static void run_full_duplex_ws_turn(uint8_t *backup_buf)
+ {
+     app_hello_set_voice_state(s_audio.controller, YAMI_VOICE_LISTENING);
+@@ -627,6 +629,21 @@
+                 if (opcode == YAMI_WS_OP_TEXT && flen > 0) {
+                     rx_buf[flen] = '\0';
+                     ESP_LOGI(TAG, "WS rx: %s", (char *)rx_buf);
++                    if (strstr((const char *)rx_buf, "\"capture_photo\"") != NULL) {
++                        char req_id[48] = {0};
++                        const char *rk = strstr((const char *)rx_buf, "\"req_id\"");
++                        if (rk) {
++                            const char *colon = strchr(rk, ':');
++                            const char *q1 = colon ? strchr(colon, '"') : NULL;
++                            const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
++                            if (q1 && q2 && (size_t)(q2 - q1 - 1) < sizeof(req_id)) {
++                                memcpy(req_id, q1 + 1, (size_t)(q2 - q1 - 1));
++                                req_id[q2 - q1 - 1] = '\0';
++                            }
++                        }
++                        upload_camera_tool_photo(req_id);
++                        continue;
++                    }
+                     if (strstr((const char *)rx_buf, "\"turn_done\"") != NULL ||
+                         strstr((const char *)rx_buf, "\"cancelled\"") != NULL) {
+                         ws_ok = true;
+@@ -758,9 +775,41 @@
+     yami_net_request_sync();
+ }
+ 
++static void upload_camera_tool_photo(const char *req_id)
++{
++    play_tone_hz(880.0f, 80, 4800);
++    uint8_t *jpeg = NULL;
++    size_t jpeg_size = 0;
++    if (yami_camera_capture_jpeg(&jpeg, &jpeg_size) == ESP_OK && jpeg && jpeg_size >= 64) {
++        char url[288];
++        if (req_id && req_id[0]) {
++            snprintf(url, sizeof(url), "%s/v1/devices/camera/upload?req_id=%s", s_audio.backend_url, req_id);
++        } else {
++            snprintf(url, sizeof(url), "%s/v1/devices/camera/upload", s_audio.backend_url);
++        }
++        esp_http_client_config_t cfg = {
++            .url = url,
++            .method = HTTP_METHOD_POST,
++            .timeout_ms = 20000,
++        };
++        esp_http_client_handle_t client = esp_http_client_init(&cfg);
++        if (client) {
++            esp_http_client_set_header(client, "Content-Type", "image/jpeg");
++            set_device_headers(client);
++            esp_http_client_set_post_field(client, (const char *)jpeg, (int)jpeg_size);
++            (void)esp_http_client_perform(client);
++            esp_http_client_cleanup(client);
++        }
++    }
++    if (jpeg) {
++        free(jpeg);
++    }
++}
++
+ static void capture_and_run_desk_check(void)
+ {
+     s_audio.busy = true;
++    play_tone_hz(880.0f, 80, 4800);
+     uint8_t *jpeg = NULL;
+     size_t jpeg_size = 0;
+     if (yami_camera_capture_jpeg(&jpeg, &jpeg_size) == ESP_OK && jpeg && jpeg_size >= 64) {

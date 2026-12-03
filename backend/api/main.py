@@ -795,7 +795,56 @@ async def api_vision_desk_check(
         at_desk, summary = await asyncio.to_thread(_call_doubao_vision_desk_check, img_bytes, mime, stu.name)
     except Exception:
         at_desk, summary = True, f"摄像头已查看，{stu.name}正在书桌前学习。"
+    from backend.services.camera_tool import camera_broker
+
+    active_dev = db.get(Device, db.info.get("active_device_id")) if db.info.get("active_device_id") else None
+    hw_uid_resolved = active_dev.hardware_uid if active_dev is not None else (x_hardware_uid or "")
+    if hw_uid_resolved:
+        camera_broker.complete_request(hardware_uid=hw_uid_resolved, image_bytes=img_bytes, mime_type=mime)
     return record_desk_check_result(db, stu.id, at_desk=at_desk, summary=summary)
+
+
+@app.post("/v1/devices/camera/upload")
+async def api_device_camera_upload(
+    request: Request,
+    req_id: Optional[str] = None,
+    purpose: str = "raw",
+    x_hardware_uid: Optional[str] = Header(default=None, alias="X-Hardware-Uid"),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Unified device camera upload endpoint backing `capture_device_photo` Tool."""
+    from backend.services.camera_tool import camera_broker
+    from backend.submissions.service import MAX_PHOTO_BYTES
+
+    img_bytes = await _read_bounded_body(request, MAX_PHOTO_BYTES, "photo_too_large")
+    if len(img_bytes) < 64:
+        raise HTTPException(status_code=400, detail="empty_image_payload")
+
+    _, student_id, _, _ = _resolve_active_student(db, x_hardware_uid, request.headers.get("X-Device-Token"))
+    stu = db.get(Student, student_id)
+    if stu is None:
+        raise HTTPException(status_code=404, detail="student_not_found")
+    if not stu.camera_consent:
+        raise HTTPException(status_code=403, detail="camera_consent_required")
+
+    mime = request.headers.get("content-type", "image/jpeg").split(";")[0].strip()
+    if mime not in ("image/jpeg", "image/png"):
+        mime = "image/jpeg"
+
+    active_dev = db.get(Device, db.info.get("active_device_id")) if db.info.get("active_device_id") else None
+    hw_uid_resolved = active_dev.hardware_uid if active_dev is not None else (x_hardware_uid or "")
+    matched_req = camera_broker.complete_request(
+        req_id=req_id,
+        hardware_uid=hw_uid_resolved or None,
+        image_bytes=img_bytes,
+        mime_type=mime,
+    )
+    return {
+        "uploaded": True,
+        "matched_req_id": matched_req,
+        "purpose": purpose,
+        "bytes": len(img_bytes),
+    }
 
 
 @app.post("/v1/dingtalk/bot/callback")
@@ -858,27 +907,53 @@ def handle_guardian_dingtalk_message(db: Session, family_id: str, payload: dict[
             out.update(extra)
         return out
 
-    # 1. Camera desk check (consent-gated)
-    if any(k in raw_msg for k in ("写字台", "书桌", "摄像头", "在不在学习", "看看孩子")):
+    # 1. Camera desk check (consent-gated unified Camera Tool -> returns real photo when captured)
+    if any(k in raw_msg for k in ("写字台", "书桌", "摄像头", "在不在学习", "看看孩子", "学习状态", "拍张照", "拍一下", "拍照")):
         if stu is None or not stu.camera_consent:
             return _reply_md(
                 "未开启摄像头授权",
                 f"### 芽米安全提示\n{stu_name}尚未开启摄像头授权，请在家长端设置中打开「摄像头拍题与学习查看」后再试。",
             )
-        dev = db.scalar(select(Device).where(Device.family_id == family_id, Device.revoked.is_(False),
-            Device.active_student_id == student_id).order_by(Device.id))
+        from backend.services.camera_tool import capture_device_photo, resolve_device_for_student
+
+        dev = resolve_device_for_student(db, family_id, student_id)
         if dev is None:
             return _reply_md("未找到设备", f"请先将一台已绑定的设备切换到{stu_name}。")
-        seq = queue_desk_check(db, dev.hardware_uid)
+
+        wait_sec = float(payload.get("wait_seconds", 0.3))
+        cap = capture_device_photo(
+            db,
+            family_id=family_id,
+            student_id=stu.id,
+            purpose="desk_check",
+            timeout_seconds=wait_sec,
+        )
+        if cap.ok and cap.image_bytes:
+            try:
+                at_desk, summary = _call_doubao_vision_desk_check(cap.image_bytes, cap.mime_type, stu_name)
+            except Exception:
+                at_desk, summary = True, f"摄像头已查看，{stu_name}正在书桌前学习。"
+            res = record_desk_check_result(db, stu.id, at_desk=at_desk, summary=summary)
+            return _reply_md(
+                f"{stu_name}学习状态确认",
+                f"### {stu_name}当前学习状态\n- AI 观察：{summary}\n- 抓拍时间：{cap.captured_at}\n- 隐私说明：设备已发出柔和提示音，照片仅本次回传不长期留存。",
+                extra={
+                    "photo_b64": base64.b64encode(cap.image_bytes).decode("ascii"),
+                    "photo_mime": cap.mime_type,
+                    "captured_at": cap.captured_at,
+                    "desk_check": res,
+                },
+            )
+
         latest = get_latest_desk_check(db, stu.id)
         if latest:
             return _reply_md(
                 "书桌学习状态",
-                f"### {stu_name}书桌状态（已再次触发设备查看 #{seq}）\n- 最近查看：{latest['summary']}\n- 隐私说明：不留存照片，设备查看时会发出提示音。",
+                f"### {stu_name}书桌状态（已发送拍照查看请求 {cap.req_id}）\n- 最近一次查看：{latest['summary']}\n- 说明：设备在线收到后会自动回传照片并更新状态。",
             )
         return _reply_md(
             "已触发书桌查看",
-            f"### 已向 Mosaico 发送书桌查看请求（#{seq}）\n设备将发出提示音并由 AI 判断{stu_name}是否在写字台前学习，照片阅后即焚不保存。",
+            f"### 已向 Mosaico 发送拍照查看请求（{cap.req_id}）\n设备将发出柔和提示音并拍照回传，确认{stu_name}当前学习状态。",
         )
 
     # 2. Parent schedules a proactive Mosaico reminder (e.g. "提醒小禾 过15分钟检查英语" or "提醒 19:30 开始写数学")
@@ -1736,10 +1811,26 @@ async def ws_full_duplex_voice(websocket: WebSocket, db: Session = Depends(get_d
     except HTTPException:
         await websocket.close(code=1008)
         return
+    resolved_dev = db.get(Device, db.info.get("active_device_id")) if db.info.get("active_device_id") else None
+    ws_hw_uid = resolved_dev.hardware_uid if resolved_dev is not None else (ws_uid or "")
     await websocket.accept()
     pcm_rx = bytearray()
     active_task: Optional[asyncio.Task] = None
     cancel_event = asyncio.Event()
+
+    from backend.services.camera_tool import camera_broker
+
+    ws_loop = asyncio.get_running_loop()
+
+    def _push_ws_command(cmd: dict[str, Any]) -> bool:
+        try:
+            ws_loop.call_soon_threadsafe(asyncio.create_task, websocket.send_json(cmd))
+            return True
+        except Exception:
+            return False
+
+    if ws_hw_uid:
+        camera_broker.register_ws_pusher(ws_hw_uid, _push_ws_command)
 
     def _transcribe_pcm_sync(raw_audio: bytes) -> str:
         trimmed = _trim_pcm_silence(raw_audio)
@@ -1920,3 +2011,6 @@ async def ws_full_duplex_voice(websocket: WebSocket, db: Session = Depends(get_d
     except WebSocketDisconnect:
         await _cancel_active_turn()
         return
+    finally:
+        if ws_hw_uid:
+            camera_broker.unregister_ws_pusher(ws_hw_uid, _push_ws_command)

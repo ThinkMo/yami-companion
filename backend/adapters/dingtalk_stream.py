@@ -118,6 +118,29 @@ class YamiDingTalkBotHandler(ChatbotHandler):
             mime = (img_resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
             return img_resp.read(), mime
 
+    def _upload_dingtalk_image(self, image_bytes: bytes, mime: str = "image/jpeg") -> str:
+        """Upload captured JPEG/PNG to DingTalk OpenAPI media/upload and return media_id."""
+        token = self._get_access_token()
+        boundary = f"----YamiBoundary{int(time.time() * 1000)}"
+        ext = "png" if "png" in (mime or "").lower() else "jpg"
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="media"; filename="desk_check.{ext}"\r\n'
+            f"Content-Type: {mime or 'image/jpeg'}\r\n\r\n"
+        ).encode("utf-8") + image_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        req = urllib.request.Request(
+            f"https://oapi.dingtalk.com/media/upload?access_token={token}&type=image",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            meta = json.loads(resp.read().decode("utf-8"))
+        media_id = str(meta.get("media_id") or "")
+        if not media_id:
+            raise RuntimeError(f"DingTalk media upload failed: {meta}")
+        return media_id
+
     def _extract_images_and_text(self, raw_data: dict, incoming: ChatbotMessage) -> tuple[list[str], str]:
         msgtype = raw_data.get("msgtype") or getattr(incoming, "message_type", "text")
         download_codes: list[str] = []
@@ -161,7 +184,8 @@ class YamiDingTalkBotHandler(ChatbotHandler):
                         data = import_dingtalk_image(db, self.family_id, img_bytes, mime, None, sender, text)
                     else:
                         data = handle_guardian_dingtalk_message(db, self.family_id, {
-                            "senderNick": sender, "conversationId": conv_id, "text": {"content": text},
+                            "senderNick": sender, "conversationId": conv_id,
+                            "text": {"content": text}, "wait_seconds": 8.0,
                         })
                 elif conv_id and not personal:
                     groups = list(db.scalars(select(DingTalkClassGroup).where(
@@ -197,7 +221,17 @@ class YamiDingTalkBotHandler(ChatbotHandler):
 
         if data.get("msgtype") == "markdown" and isinstance(data.get("markdown"), dict):
             md = data["markdown"]
-            self.reply_markdown(md.get("title", "芽米回复"), md.get("text", ""), incoming)
+            md_text = md.get("text", "")
+            if data.get("photo_b64"):
+                try:
+                    import base64 as _b64
+
+                    img_bytes = _b64.b64decode(data["photo_b64"])
+                    media_id = self._upload_dingtalk_image(img_bytes, data.get("photo_mime") or "image/jpeg")
+                    md_text = f"![书桌现场照片]({media_id})\n\n" + md_text
+                except Exception as exc:
+                    logger.warning("DingTalk photo upload failed, sending text summary only: %s", exc)
+            self.reply_markdown(md.get("title", "芽米回复"), md_text, incoming)
         else:
             reply_txt = (data.get("text") or {}).get("content") or str(data)
             self.reply_text(reply_txt, incoming)
