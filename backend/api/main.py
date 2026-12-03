@@ -147,11 +147,24 @@ def health() -> dict[str, str]:
 
 
 @app.get("/guardian")
+@app.get("/guardian/")
 def serve_guardian_web():
-    web_file = Path(__file__).resolve().parents[2] / "apps" / "guardian" / "index.html"
+    root = Path(__file__).resolve().parents[2] / "apps" / "guardian"
+    dist_index = root / "dist" / "index.html"
+    web_file = dist_index if dist_index.exists() else (root / "index.html")
     if not web_file.exists():
         raise HTTPException(status_code=404, detail="guardian_web_not_built")
     return FileResponse(web_file)
+
+
+@app.get("/guardian/assets/{filename}")
+def serve_guardian_dist_asset(filename: str):
+    if "/" in filename or ".." in filename:
+        raise HTTPException(status_code=404, detail="asset_not_found")
+    asset_file = Path(__file__).resolve().parents[2] / "apps" / "guardian" / "dist" / "assets" / filename
+    if not asset_file.exists():
+        raise HTTPException(status_code=404, detail="asset_not_found")
+    return FileResponse(asset_file)
 
 
 @app.get("/guardian/pet-ui-options")
@@ -1687,6 +1700,52 @@ def _call_doubao_vision_tutor(image_bytes: bytes, mime_type: str, student_name: 
             if c.get("type") == "output_text" and c.get("text"):
                 texts.append(str(c["text"]))
     return " ".join(texts).strip()
+
+
+@app.post("/v1/devices/assignments/complete")
+def api_device_complete_assignment(
+    payload: dict[str, Any],
+    request: Request,
+    x_hardware_uid: Optional[str] = Header(default=None, alias="X-Hardware-Uid"),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Trust-the-child direct completion from Mosaico (button tap or Pomodoro finish, no photo proof required)."""
+    family_id, student_id, _, _ = _resolve_active_student(
+        db, x_hardware_uid, request.headers.get("X-Device-Token")
+    )
+    asg_id = str(payload.get("assignment_id") or "").strip()
+    subject = str(payload.get("subject") or "").strip()
+    asg: Optional[Assignment] = None
+    if asg_id:
+        asg = db.scalar(
+            select(Assignment).where(
+                Assignment.id == asg_id,
+                Assignment.family_id == family_id,
+                Assignment.student_id == student_id,
+            )
+        )
+    if asg is None:
+        today = get_student_assignments(
+            db, family_id=family_id, student_id=student_id, subject=subject or None, today_only=True
+        )
+        target = next((a for a in today.assignments if not a.completed), None)
+        asg = db.get(Assignment, target.id) if target else None
+    if asg is None:
+        return {"ok": False, "message": "assignment_not_found", "pet_coins_gained": 0}
+    from backend.services.assignments import set_assignment_completed
+
+    now = datetime.now(timezone.utc)
+    coins = set_assignment_completed(db, asg, True, now)
+    db.commit()
+    pet = get_or_create_pet(db, family_id=family_id, student_id=student_id)
+    return {
+        "ok": True,
+        "assignment_id": asg.id,
+        "subject": asg.subject,
+        "completed": True,
+        "pet_coins_gained": coins,
+        "pet_coins_total": pet.coins,
+    }
 
 
 @app.post("/v1/vision/capture-turn")

@@ -57,6 +57,16 @@ class CameraCaptureBroker:
             if self._ws_pushers.get(hardware_uid) is pusher:
                 self._ws_pushers.pop(hardware_uid, None)
 
+    def push_device_command(self, hardware_uid: str, payload: dict[str, Any]) -> bool:
+        with self._lock:
+            pusher = self._ws_pushers.get(hardware_uid)
+        if pusher is None:
+            return False
+        try:
+            return bool(pusher(payload))
+        except Exception:
+            return False
+
     def create_request(self, hardware_uid: str, purpose: str) -> tuple[_PendingCapture, bool]:
         req_id = f"cam_{uuid.uuid4().hex[:12]}"
         pending = _PendingCapture(req_id=req_id, hardware_uid=hardware_uid, purpose=purpose)

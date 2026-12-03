@@ -85,7 +85,7 @@ if [[ "$BUILD_ONLY" -eq 0 && -z "$SERIAL_PORT" ]]; then
 fi
 
 cd "$FW_DIR"
-for patch_file in mosaico-device-identity.patch mosaico-dictation-receipt.patch mosaico-display-rotation.patch mosaico-pairing-recovery.patch mosaico-nvs-backend-url.patch mosaico-camera-tool.patch; do
+for patch_file in mosaico-device-identity.patch mosaico-dictation-receipt.patch mosaico-display-rotation.patch mosaico-pairing-recovery.patch mosaico-nvs-backend-url.patch mosaico-camera-tool.patch mosaico-pomodoro.patch; do
   patch_path="$ROOT_DIR/scripts/$patch_file"
   if ! git apply --reverse --check -C0 "$patch_path" 2>/dev/null; then
     git apply --check "$patch_path" && git apply "$patch_path" || {

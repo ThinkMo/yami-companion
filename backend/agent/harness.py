@@ -49,7 +49,8 @@ STATIC_COMPANION_RULES = (
     "1. 你正在通过桌面音箱和孩子语音对话，每次回复控制在 1–2 句话（不超过 45 个汉字），口语化、自然温暖，不使用 Markdown、星号、编号列表或 Emoji。\n"
     "2. 涉及今日作业、教材听写、学习记忆时，必须优先调用对应工具获取真实数据，禁止编造。\n"
     "3. 听写过程中只能报词语和语境提示，绝不拼写拆字；遇到数学题只给最小启发线索，绝不直接说出最终答案。\n"
-    "4. 严格隔离不同学生的身份与记忆：只使用当前学生档案与历史对话；如果孩子要求切换学生、换人或报出家里另一个孩子的名字，立即调用 switch_student 工具。"
+    "4. 严格隔离不同学生的身份与记忆：只使用当前学生档案与历史对话；如果孩子要求切换学生、换人或报出家里另一个孩子的名字，立即调用 switch_student 工具。\n"
+    "5. 充分信任孩子：孩子说某科作业写完了就直接调用 mark_assignment_completed 标记完成并鼓励，不要要求孩子拍照留证；若孩子想开始做某科作业并设定计时（如“数学定个25分钟番茄钟”），调用 start_assignment_pomodoro。"
 )
 
 
@@ -259,14 +260,14 @@ def _build_tool_schemas_chat() -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "capture_device_photo",
-                "description": "基础拍照工具：触发 Mosaico 摄像头按需抓拍（需家长已开启摄像头授权）。孩子说'帮我看看这道题'、'拍一下这道题'时传 purpose='question'；拍照留证作业传 purpose='submission'；查看书桌学习状态传 purpose='desk_check'。",
+                "description": "基础拍照工具：触发 Mosaico 摄像头按需抓拍（需家长已开启摄像头授权）。孩子说'帮我看看这道题'、'拍一下这道题'时传 purpose='question'；查看书桌学习状态传 purpose='desk_check'。注意：作业完成信任孩子，无需拍照留证。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "purpose": {
                             "type": "string",
-                            "enum": ["question", "submission", "desk_check"],
-                            "description": "拍照用途：question(拍题启发) / submission(作业留证) / desk_check(查看书桌)",
+                            "enum": ["question", "desk_check"],
+                            "description": "拍照用途：question(拍题启发) / desk_check(查看书桌)",
                         },
                         "hint": {
                             "type": "string",
@@ -274,6 +275,26 @@ def _build_tool_schemas_chat() -> list[dict[str, Any]]:
                         },
                     },
                     "required": ["purpose"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "start_assignment_pomodoro",
+                "description": "为当前孩子的某科作业在 Mosaico 桌宠屏幕上启动专注番茄钟倒计时（如：数学作业定个25分钟番茄钟、开始写语文计时20分钟）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "subject": {
+                            "type": "string",
+                            "description": "学科名称，如数学、语文、英语；留空则自动选择第一项未完成作业",
+                        },
+                        "minutes": {
+                            "type": "integer",
+                            "description": "番茄钟时长（分钟，5-60之间，默认25）",
+                        },
+                    },
                 },
             },
         },
@@ -683,6 +704,47 @@ class YamiAgentHarness:
             return {
                 "count": len(rows),
                 "items": [{"topic_id": r.topic_id, "problem_id": r.problem_id} for r in rows],
+            }
+
+        if name == "start_assignment_pomodoro":
+            subject = str(arguments.get("subject") or "").strip()
+            try:
+                minutes = int(arguments.get("minutes") or 25)
+            except (TypeError, ValueError):
+                minutes = 25
+            minutes = max(1, min(60, minutes))
+            today = get_student_assignments(
+                db, family_id=family_id, student_id=student_id, subject=subject or None, today_only=True
+            )
+            target = next((a for a in today.assignments if not a.completed), next(iter(today.assignments), None))
+            title = f"{target.subject} · {(target.content or '')[:14]}" if target else (f"{subject} · 专注番茄钟" if subject else "专注番茄钟")
+            asg_id = target.id if target else ""
+            dev = None
+            active_dev_id = db.info.get("active_device_id")
+            if active_dev_id:
+                dev = db.get(Device, active_dev_id)
+            if dev is None:
+                dev = db.scalar(select(Device).where(Device.family_id == family_id).limit(1))
+            pushed = False
+            if dev is not None and dev.hardware_uid:
+                from backend.services.camera_tool import camera_broker
+
+                pushed = camera_broker.push_device_command(
+                    dev.hardware_uid,
+                    {
+                        "type": "pomodoro_start",
+                        "assignment_id": asg_id,
+                        "title": title,
+                        "minutes": minutes,
+                    },
+                )
+            return {
+                "started": True,
+                "assignment_id": asg_id,
+                "subject": target.subject if target else (subject or "专注"),
+                "title": title,
+                "minutes": minutes,
+                "pushed_to_device": pushed,
             }
 
         if name == "mark_assignment_completed":

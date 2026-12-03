@@ -186,48 +186,9 @@ def test_guardian_v2_today_stages_growth_analytics_emotion_and_skill_lifecycle(c
     assert any(it["title"] == "上台讲题思路清晰" and it["teacher_name"] == "王老师" for it in ga2["teacher_praise_board"]["items"])
     assert "habit_summary" in ga2 and "avg_homework_pct_7d" in ga2["habit_summary"]
 
-    # 4. Guardian Web v2 HTML structure check (方案 1 · 晨光白瓷 3-col layout + consolidated Growth IA)
+    # 4. Guardian Web shadcn/ui React SPA shell & assets check
     html = client.get("/guardian").text
-    assert 'id="tab-skills"' in html
-    assert 'id="tab-dictation"' not in html
-    assert 'id="growth-list"' not in html
-    assert "摄像头拍题辅导" not in html
-    assert "时间流逝与" not in html
+    assert '<div id="root"></div>' in html
+    assert "芽米学习伙伴" in html
     assert "PostgreSQL + Graphiti" not in html
     assert "Neo4j" not in html
-    assert "#1A73E8" in html
-    assert 'class="context-rail"' in html
-    assert "成长日历" in html
-    assert 'id="praise-board-list"' in html
-    assert 'id="habit-auto-stats"' in html
-    assert 'id="account-dialog"' in html
-    assert 'id="help-dialog"' in html
-    assert 'id="growth-month-picker"' in html
-    assert 'id="growth-today-label"' in html
-    assert 'id="growth-cal-grid"' in html
-    assert 'id="custom-tasks-list"' in html
-    assert 'id="conv-date-filter"' in html
-    assert 'id="set-dt-appid"' in html
-    assert 'id="set-dt-secret"' in html
-    assert 'id="set-dt-groups"' in html
-    assert "previewSelectedBreed()" in html
-    assert 'role="tabpanel"' in html
-    assert "skip-link" in html
-    # Today strict order: Homework -> Todo -> Review/Preview -> Teacher Feedback; Custom Tasks managed in Settings
-    assert (
-        html.index('id="assignments-list"')
-        < html.index('id="action-section"')
-        < html.index('id="today-review-list"')
-        < html.index('id="today-class-perf-list"')
-        < html.index('id="tab-settings"')
-        < html.index('id="custom-tasks-list"')
-    )
-    # Growth strict order: 成长日历 -> 教师表扬看板 -> 教材学情 -> 习惯统计 -> 学习记忆
-    assert (
-        html.index('id="growth-cal-grid"')
-        < html.index('id="praise-board-list"')
-        < html.index('id="growth-curriculum-units"')
-        < html.index('id="habit-auto-stats"')
-        < html.index('id="memory-list"')
-        < html.index('id="tab-settings"')
-    )

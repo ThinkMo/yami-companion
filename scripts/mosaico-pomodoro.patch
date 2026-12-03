@@ -1,0 +1,398 @@
+--- a/components/app_hello/include/app_hello.h
++++ b/components/app_hello/include/app_hello.h
+@@ -82,6 +82,14 @@
+ /** Thread-safe jump to Pet House page with feeding/heart celebration animation. */
+ void app_hello_enter_hero_page(app_hello_handle_t handle);
+ 
++/** Thread-safe start of a Pomodoro focus timer (from voice command or backend WS). */
++void app_hello_start_pomodoro(app_hello_handle_t handle, const char *assignment_id,
++                              const char *title, int minutes);
++
++/** Returns true once when the child completes a task on Mosaico (button or Pomodoro end). */
++bool app_hello_consume_local_task_complete(app_hello_handle_t handle,
++                                           char *out_assignment_id, size_t out_size);
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/components/app_hello/app_hello.c
++++ b/components/app_hello/app_hello.c
+@@ -19,8 +19,11 @@
+     YAMI_PAGE_CHEER = 3,
+     YAMI_PAGE_PAIR = 4,
+     YAMI_PAGE_HERO = 5,
++    YAMI_PAGE_POMO_PICK = 6,
+ } yami_page_t;
+ 
++static const int POMO_PRESETS[5] = {15, 20, 25, 30, 0};
++
+ struct app_hello {
+     esp_gsp_handle_t ui;
+     void *poll_timer;
+@@ -48,9 +51,22 @@
+     char task_titles[3][40];
+     char task_assignments[3][65];
+     char visible_assignment[65];
++    char visible_title[40];
+     char focus_assignment[65];
++    char focus_title[40];
+     bool visible_dictation;
+     atomic_bool focus_dictation;
++    int pomo_preset_idx;
++    int pomo_total_sec;
++    int pomo_rem_sec;
++    TickType_t pomo_end_tick;
++    bool pomo_active;
++    atomic_int pending_pomo_start;
++    int pending_pomo_minutes;
++    char pending_pomo_id[65];
++    char pending_pomo_title[40];
++    atomic_int local_complete_pushed;
++    char local_complete_id[65];
+     int pending_count;
+     char pet_name[24];
+     char pet_coins[12];
+@@ -162,11 +178,28 @@
+         portENTER_CRITICAL(&s_task_lock);
+         memcpy(title, s->task_titles[s->task_idx], sizeof(title));
+         s->visible_dictation = strstr(title, "语音听写") != NULL;
++        memcpy(s->visible_title, title, sizeof(s->visible_title));
+         memcpy(s->visible_assignment, s->task_assignments[s->task_idx], sizeof(s->visible_assignment));
+         portEXIT_CRITICAL(&s_task_lock);
+         remember_error(s, gsp_hello_main_title_set_text(s->ui, title));
+         remember_error(s, gsp_hello_sub_line_set_text(s->ui, tsub));
+         remember_error(s, gsp_hello_left_hint_set_text(s->ui, "下一项"));
++        remember_error(s, gsp_hello_right_hint_set_text(s->ui, s->visible_dictation ? "开始听写" : "定番茄钟"));
++        break;
++    }
++    case YAMI_PAGE_POMO_PICK: {
++        set_pose(s, 0);
++        const int mins = POMO_PRESETS[s->pomo_preset_idx % 5];
++        char ptitle[32];
++        if (mins > 0) {
++            snprintf(ptitle, sizeof(ptitle), "%d 分钟", mins);
++        } else {
++            snprintf(ptitle, sizeof(ptitle), "自由计时");
++        }
++        remember_error(s, gsp_hello_status_label_set_text(s->ui, s->focus_title[0] ? s->focus_title : "专注番茄钟"));
++        remember_error(s, gsp_hello_main_title_set_text(s->ui, ptitle));
++        remember_error(s, gsp_hello_sub_line_set_text(s->ui, "设定专注番茄钟时长"));
++        remember_error(s, gsp_hello_left_hint_set_text(s->ui, "换时长"));
+         remember_error(s, gsp_hello_right_hint_set_text(s->ui, "开始专注"));
+         break;
+     }
+@@ -180,9 +213,18 @@
+             remember_error(s, gsp_hello_right_hint_set_text(s->ui, "返回 · 长按说话"));
+         } else {
+             set_pose(s, 2);
+-            remember_error(s, gsp_hello_status_label_set_text(s->ui, "专注中"));
+-            remember_error(s, gsp_hello_main_title_set_text(s->ui, "专注写作业"));
+-            remember_error(s, gsp_hello_sub_line_set_text(s->ui, ""));
++            if (s->pomo_active && s->pomo_total_sec > 0) {
++                char clock_buf[24];
++                const int rem = s->pomo_rem_sec > 0 ? s->pomo_rem_sec : 0;
++                snprintf(clock_buf, sizeof(clock_buf), "%02d:%02d", rem / 60, rem % 60);
++                remember_error(s, gsp_hello_status_label_set_text(s->ui, "番茄专注中"));
++                remember_error(s, gsp_hello_main_title_set_text(s->ui, clock_buf));
++                remember_error(s, gsp_hello_sub_line_set_text(s->ui, s->focus_title));
++            } else {
++                remember_error(s, gsp_hello_status_label_set_text(s->ui, "专注中"));
++                remember_error(s, gsp_hello_main_title_set_text(s->ui, "专注写作业"));
++                remember_error(s, gsp_hello_sub_line_set_text(s->ui, s->focus_title));
++            }
+             remember_error(s, gsp_hello_left_hint_set_text(s->ui, "拍题提示"));
+             remember_error(s, gsp_hello_right_hint_set_text(s->ui, "完成作业"));
+         }
+@@ -191,8 +233,8 @@
+         set_pose(s, 3);
+         remember_error(s, gsp_hello_status_label_set_text(s->ui, "太棒了 · 宠粮币+20"));
+         remember_error(s, gsp_hello_main_title_set_text(s->ui, "完成了！"));
+-        remember_error(s, gsp_hello_sub_line_set_text(s->ui, ""));
+-        remember_error(s, gsp_hello_left_hint_set_text(s->ui, s->focus_assignment[0] ? "拍照留证" : ""));
++        remember_error(s, gsp_hello_sub_line_set_text(s->ui, s->focus_title));
++        remember_error(s, gsp_hello_left_hint_set_text(s->ui, "继续作业"));
+         remember_error(s, gsp_hello_right_hint_set_text(s->ui, "宠物小屋"));
+         break;
+     case YAMI_PAGE_HERO: {
+@@ -248,10 +290,16 @@
+         yami_pet_cycle_food_slot(&s->pet);
+         render_ui(s);
+         break;
++    case YAMI_PAGE_POMO_PICK:
++        s->pomo_preset_idx = (s->pomo_preset_idx + 1) % 5;
++        render_ui(s);
++        break;
+     case YAMI_PAGE_FOCUS:
+         set_pose(s, 2);
+         break;
+     case YAMI_PAGE_CHEER:
++        show_page(s, YAMI_PAGE_TASKS);
++        break;
+     case YAMI_PAGE_PAIR:
+         show_page(s, YAMI_PAGE_HOME);
+         break;
+@@ -278,7 +326,9 @@
+     case YAMI_PAGE_CHEER:
+         show_page(s, YAMI_PAGE_HERO);
+         break;
++    case YAMI_PAGE_POMO_PICK:
+     case YAMI_PAGE_FOCUS:
++        s->pomo_active = false;
+         show_page(s, YAMI_PAGE_TASKS);
+         break;
+     case YAMI_PAGE_HERO:
+@@ -300,12 +350,43 @@
+     case YAMI_PAGE_TASKS:
+         portENTER_CRITICAL(&s_task_lock);
+         memcpy(s->focus_assignment, s->visible_assignment, sizeof(s->focus_assignment));
++        memcpy(s->focus_title, s->visible_title, sizeof(s->focus_title));
+         atomic_store(&s->focus_dictation, s->visible_dictation);
+         portEXIT_CRITICAL(&s_task_lock);
++        if (s->visible_dictation) {
++            s->pomo_active = false;
++            show_page(s, YAMI_PAGE_FOCUS);
++        } else {
++            s->pomo_preset_idx = 2; /* Default 25 min Pomodoro */
++            show_page(s, YAMI_PAGE_POMO_PICK);
++        }
++        break;
++    case YAMI_PAGE_POMO_PICK: {
++        const int mins = POMO_PRESETS[s->pomo_preset_idx % 5];
++        if (mins > 0) {
++            s->pomo_total_sec = mins * 60;
++            s->pomo_rem_sec = s->pomo_total_sec;
++            s->pomo_end_tick = xTaskGetTickCount() + pdMS_TO_TICKS((uint32_t)s->pomo_total_sec * 1000U);
++            s->pomo_active = true;
++        } else {
++            s->pomo_total_sec = 0;
++            s->pomo_rem_sec = 0;
++            s->pomo_active = false;
++        }
+         show_page(s, YAMI_PAGE_FOCUS);
+         break;
++    }
+     case YAMI_PAGE_FOCUS:
+-        show_page(s, atomic_load(&s->focus_dictation) ? YAMI_PAGE_TASKS : YAMI_PAGE_CHEER);
++        s->pomo_active = false;
++        if (atomic_load(&s->focus_dictation)) {
++            show_page(s, YAMI_PAGE_TASKS);
++        } else {
++            portENTER_CRITICAL(&s_task_lock);
++            strlcpy(s->local_complete_id, s->focus_assignment, sizeof(s->local_complete_id));
++            portEXIT_CRITICAL(&s_task_lock);
++            atomic_store(&s->local_complete_pushed, 1);
++            show_page(s, YAMI_PAGE_CHEER);
++        }
+         break;
+     case YAMI_PAGE_CHEER:
+         show_page(s, YAMI_PAGE_HERO);
+@@ -383,6 +464,25 @@
+             render_ui(s);
+         }
+     }
++    if (atomic_exchange(&s->pending_pomo_start, 0)) {
++        portENTER_CRITICAL(&s_task_lock);
++        strlcpy(s->focus_assignment, s->pending_pomo_id, sizeof(s->focus_assignment));
++        strlcpy(s->focus_title, s->pending_pomo_title, sizeof(s->focus_title));
++        const int pmins = s->pending_pomo_minutes;
++        portEXIT_CRITICAL(&s_task_lock);
++        atomic_store(&s->focus_dictation, false);
++        if (pmins > 0) {
++            s->pomo_total_sec = pmins * 60;
++            s->pomo_rem_sec = s->pomo_total_sec;
++            s->pomo_end_tick = xTaskGetTickCount() + pdMS_TO_TICKS((uint32_t)s->pomo_total_sec * 1000U);
++            s->pomo_active = true;
++        } else {
++            s->pomo_total_sec = 0;
++            s->pomo_rem_sec = 0;
++            s->pomo_active = false;
++        }
++        show_page(s, YAMI_PAGE_FOCUS);
++    }
+     if (atomic_exchange(&s->pending_hero_jump, 0)) {
+         s->breakthrough_ticks = 45;
+         yami_pet_trigger_feed_anim(&s->pet);
+@@ -403,6 +503,32 @@
+             yami_pet_tick(&s->pet);
+             (void)esp_gsp_canvas_invalidate(s->ui, GSP_HELLO_BIND_TOWN_CANVAS);
+         }
++    } else if (cur_pg == YAMI_PAGE_FOCUS && s->voice_state == YAMI_VOICE_IDLE &&
++               !atomic_load(&s->focus_dictation) && s->pomo_active && s->pomo_total_sec > 0) {
++        const TickType_t now_tick = xTaskGetTickCount();
++        int rem_sec = 0;
++        if ((int32_t)(s->pomo_end_tick - now_tick) > 0) {
++            rem_sec = (int)((s->pomo_end_tick - now_tick) / configTICK_RATE_HZ) + 1;
++            if (rem_sec > s->pomo_total_sec) {
++                rem_sec = s->pomo_total_sec;
++            }
++        }
++        if (rem_sec != s->pomo_rem_sec) {
++            s->pomo_rem_sec = rem_sec;
++            if (rem_sec <= 0) {
++                s->pomo_active = false;
++                portENTER_CRITICAL(&s_task_lock);
++                strlcpy(s->local_complete_id, s->focus_assignment, sizeof(s->local_complete_id));
++                portEXIT_CRITICAL(&s_task_lock);
++                atomic_store(&s->local_complete_pushed, 1);
++                show_page(s, YAMI_PAGE_CHEER);
++            } else {
++                char clock_buf[24];
++                snprintf(clock_buf, sizeof(clock_buf), "%02d:%02d", rem_sec / 60, rem_sec % 60);
++                remember_error(s, gsp_hello_main_title_set_text(s->ui, clock_buf));
++            }
++        }
++        target_ring = ((s->pomo_total_sec - s->pomo_rem_sec) * 100) / s->pomo_total_sec;
+     } else if (s->voice_state != YAMI_VOICE_IDLE) {
+         const int phase = (int)(s->anim_tick % 32);
+         const int tri = phase < 16 ? phase : (32 - phase);
+@@ -702,4 +828,38 @@
+         return;
+     }
+     atomic_store(&handle->pending_hero_jump, 1);
++}
++
++void app_hello_start_pomodoro(app_hello_handle_t handle, const char *assignment_id,
++                              const char *title, int minutes)
++{
++    if (!handle) {
++        return;
++    }
++    if (minutes < 0) {
++        minutes = 0;
++    } else if (minutes > 60) {
++        minutes = 60;
++    }
++    portENTER_CRITICAL(&s_task_lock);
++    strlcpy(handle->pending_pomo_id, assignment_id ? assignment_id : "", sizeof(handle->pending_pomo_id));
++    strlcpy(handle->pending_pomo_title, (title && title[0]) ? title : "专注番茄钟", sizeof(handle->pending_pomo_title));
++    handle->pending_pomo_minutes = minutes;
++    portEXIT_CRITICAL(&s_task_lock);
++    atomic_store(&handle->pending_pomo_start, 1);
+ }
++
++bool app_hello_consume_local_task_complete(app_hello_handle_t handle,
++                                           char *out_assignment_id, size_t out_size)
++{
++    if (!handle || !out_assignment_id || out_size == 0) {
++        return false;
++    }
++    if (!atomic_exchange(&handle->local_complete_pushed, 0)) {
++        return false;
++    }
++    portENTER_CRITICAL(&s_task_lock);
++    strlcpy(out_assignment_id, handle->local_complete_id, out_size);
++    portEXIT_CRITICAL(&s_task_lock);
++    return true;
++}
+--- a/main/main.c
++++ b/main/main.c
+@@ -92,9 +92,6 @@
+                     if (pg == 2 && !app_hello_focus_is_dictation(application.controller)) {
+                         ESP_LOGI(TAG, "Interaction key: LEFT TAP on Focus -> camera photo question");
+                         yami_audio_trigger_vision_turn(false);
+-                    } else if (pg == 3) {
+-                        ESP_LOGI(TAG, "Interaction key: LEFT TAP on Cheer -> camera submission proof");
+-                        yami_audio_trigger_vision_turn(true);
+                     } else {
+                         ESP_LOGI(TAG, "Interaction key: LEFT TAP");
+                         app_hello_post_key_event(application.controller, YAMI_KEY_LEFT_TAP);
+--- a/main/yami_audio.c
++++ b/main/yami_audio.c
+@@ -642,6 +642,40 @@
+                             }
+                         }
+                         upload_camera_tool_photo(req_id);
++                        continue;
++                    }
++                    if (strstr((const char *)rx_buf, "\"pomodoro_start\"") != NULL) {
++                        char asg_id[65] = {0};
++                        char ptitle[40] = {0};
++                        int mins = 25;
++                        const char *ak = strstr((const char *)rx_buf, "\"assignment_id\"");
++                        if (ak) {
++                            const char *c = strchr(ak, ':');
++                            const char *q1 = c ? strchr(c, '"') : NULL;
++                            const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
++                            if (q1 && q2 && (size_t)(q2 - q1 - 1) < sizeof(asg_id)) {
++                                memcpy(asg_id, q1 + 1, (size_t)(q2 - q1 - 1));
++                                asg_id[q2 - q1 - 1] = '\0';
++                            }
++                        }
++                        const char *tk = strstr((const char *)rx_buf, "\"title\"");
++                        if (tk) {
++                            const char *c = strchr(tk, ':');
++                            const char *q1 = c ? strchr(c, '"') : NULL;
++                            const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
++                            if (q1 && q2 && (size_t)(q2 - q1 - 1) < sizeof(ptitle)) {
++                                memcpy(ptitle, q1 + 1, (size_t)(q2 - q1 - 1));
++                                ptitle[q2 - q1 - 1] = '\0';
++                            }
++                        }
++                        const char *mk = strstr((const char *)rx_buf, "\"minutes\"");
++                        if (mk) {
++                            const char *c = strchr(mk, ':');
++                            if (c) {
++                                mins = atoi(c + 1);
++                            }
++                        }
++                        app_hello_start_pomodoro(s_audio.controller, asg_id, ptitle, mins);
+                         continue;
+                     }
+                     if (strstr((const char *)rx_buf, "\"turn_done\"") != NULL ||
+--- a/main/yami_net.c
++++ b/main/yami_net.c
+@@ -404,6 +404,32 @@
+     const int status = esp_http_client_get_status_code(client);
+     esp_http_client_cleanup(client);
+     ESP_LOGI(TAG, "Pushed local pet feed slot=%d (err=0x%x status=%d)", food_slot, err, status);
++}
++
++static void push_local_task_complete(const char *assignment_id)
++{
++    char url[256];
++    snprintf(url, sizeof(url), "%s/v1/devices/assignments/complete", s_backend_url);
++    char body[128];
++    snprintf(body, sizeof(body), "{\"assignment_id\":\"%s\"}", assignment_id ? assignment_id : "");
++    esp_http_client_config_t cfg = {
++        .url = url,
++        .method = HTTP_METHOD_POST,
++        .timeout_ms = 3000,
++    };
++    esp_http_client_handle_t client = esp_http_client_init(&cfg);
++    if (!client) {
++        return;
++    }
++    esp_http_client_set_header(client, "Content-Type", "application/json");
++    esp_http_client_set_header(client, "X-Hardware-Uid", s_hw_uid);
++    esp_http_client_set_header(client, "X-Device-Token", s_dev_token);
++    esp_http_client_set_post_field(client, body, (int)strlen(body));
++    esp_err_t err = esp_http_client_perform(client);
++    const int status = esp_http_client_get_status_code(client);
++    esp_http_client_cleanup(client);
++    ESP_LOGI(TAG, "Pushed local task complete id=%s (err=0x%x status=%d)",
++             assignment_id ? assignment_id : "", err, status);
+ }
+ 
+ static void net_sync_task(void *arg)
+@@ -424,11 +450,19 @@
+             }
+             ticks = (ticks + 1) % 96; /* Refresh pairing code every ~8 minutes, profiles every 5s */
+ 
+-            /* Responsive 200ms poll for instant hardware pet-feed or student-switch push */
++            /* Responsive 200ms poll for instant hardware pet-feed, student-switch, or task-complete push */
+             for (int i = 0; i < 25; ++i) {
+                 const int feed_slot = app_hello_consume_local_pet_feed(s_ctrl);
+                 const int local_slot = app_hello_consume_local_student_switch(s_ctrl);
+-                if (feed_slot >= 0) {
++                char completed_asg[65] = {0};
++                const bool task_done = app_hello_consume_local_task_complete(
++                    s_ctrl, completed_asg, sizeof(completed_asg));
++                if (task_done) {
++                    push_local_task_complete(completed_asg);
++                    if (sync_student_profiles()) {
++                        request_live_pairing_code();
++                    }
++                } else if (feed_slot >= 0) {
+                     push_local_pet_feed(feed_slot);
+                     if (sync_student_profiles()) {
+                         request_live_pairing_code();

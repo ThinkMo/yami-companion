@@ -38,6 +38,7 @@ SYSTEM_PROMPT = """你是「芽米伴学」家长端智能管家，正在钉钉�
   "actions": [
     {"type": "add_assignment", "subject": "数学/语文/英语/科学/其他", "content": "具体作业内容", "page_ref": "如P44或空", "submission_mode": "paper_next_day|dingtalk_online|none"},
     {"type": "revise_assignment", "subject": "数学/语文/英语/科学/其他", "content": "更正后的完整作业内容", "page_ref": "如P44或空"},
+    {"type": "complete_assignment", "subject": "数学/语文/英语/科学/其他"},
     {"type": "record_unit_exam", "subject": "数学/语文/英语/科学", "unit_index": 3, "unit_title": "第3单元", "score": 92, "max_score": 100, "weak_points": ["具体错题/薄弱知识点"], "summary": "简短卷面掌握点评"},
     {"type": "set_timetable", "schedule": {"1": ["语文","数学","英语"], "2": ["数学","语文","体育"]}},
     {"type": "create_routine", "title": "下午接元宝放学", "time_hhmm": "17:10", "days_of_week": [1,2,3,4,5], "notify_dingtalk": true, "notify_mosaico": true},
@@ -58,6 +59,7 @@ SYSTEM_PROMPT = """你是「芽米伴学」家长端智能管家，正在钉钉�
 7. 若包含老师点名表扬或课堂表现反馈，生成 add_praise（会进入「教师表扬看板」）。
 8. 若消息仅为无关闲聊、表情包、刷卡或纯查询，actions 置为空数组 []。
 9. 若家长明确要求清空旧作业/演示作业，生成 clear_assignments。
+10. 若家长或孩子说某科作业已完成/写完了，直接生成 complete_assignment 标记完成（充分信任孩子，无需拍照留证）。
 """
 
 
@@ -447,6 +449,21 @@ def run_dingtalk_agent_turn(
                 page_ref=pref,
                 commit=False,
             )
+        elif atype == "complete_assignment":
+            from backend.services.assignments import set_assignment_completed
+
+            subj = str(act.get("subject") or teacher_subject or "").strip()
+            today = get_student_assignments(
+                db, family_id=family_id, student_id=student.id, subject=subj or None, today_only=True
+            )
+            target = next((a for a in today.assignments if not a.completed), None)
+            if target is not None:
+                asg = db.get(Assignment, target.id)
+                if asg is not None:
+                    coins = set_assignment_completed(db, asg, True, now)
+                    executed.append(f"已完成：{asg.subject} · {asg.content[:24]}（无需留证，宠粮币+{coins}）")
+            else:
+                executed.append(f"未找到待完成的{subj or ''}作业")
         elif atype == "record_unit_exam":
             from backend.services.unit_mastery import record_unit_exam_result
 

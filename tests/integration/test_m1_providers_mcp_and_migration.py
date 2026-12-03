@@ -229,14 +229,21 @@ def test_bidirectional_family_migration_export_import_and_idempotency(client, db
 
 
 def test_guardian_web_has_no_overseas_cdn_dependencies(client):
+    import re
+
     html = client.get("/guardian").text
     assert "fonts.googleapis.com" not in html
     assert "esm.run" not in html
     assert "unpkg.com" not in html
-    assert "backend-profile-badge" in html
-    assert "exportFamilyMigrationBundle()" in html
-    assert "importFamilyMigrationBundle(event)" in html
-    assert "@media (max-width: 640px)" in html
+    assets = re.findall(r'/guardian/assets/[^"\']+', html)
+    assert len(assets) >= 2
+    bundle_text = html + "\n".join(client.get(a).text for a in assets)
+    assert "fonts.googleapis.com" not in bundle_text
+    assert "esm.run" not in bundle_text
+    assert "unpkg.com" not in bundle_text
+    assert "/v1/capabilities" in bundle_text
+    assert "/v1/guardian/family/export" in bundle_text
+    assert "/v1/guardian/family/import" in bundle_text
 
 
 def test_tencent_hunyuan_free_tier_workbuddy_profile(client, monkeypatch):

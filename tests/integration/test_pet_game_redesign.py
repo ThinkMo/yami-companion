@@ -213,10 +213,7 @@ def test_mosaico_480x480_fullscreen_polaroid_ui_and_c_renderer():
 def test_guardian_web_polaroid_pet_card_and_assets_served(client):
     web = client.get("/guardian")
     assert web.status_code == 200
-    html = web.text
-    assert "pet-polaroid-screen" in html
-    assert "guardianRecallPet()" in html
-    assert "guardianSimulatePetTime(7)" not in html
+    assert '<div id="root"></div>' in web.text
 
     opt = client.get("/guardian/pet-ui-options")
     assert opt.status_code == 200
