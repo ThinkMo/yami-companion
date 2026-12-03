@@ -127,6 +127,19 @@ interface CapabilitiesInfo {
   migration_supported?: boolean;
 }
 
+const DWS_SYNC_STORAGE_KEY = "yami_last_dws_sync";
+
+function formatLocalTime(iso?: string | null): string {
+  if (!iso) return "暂无";
+  const normalized = /Z|[+-]\d\d:\d\d$/.test(iso) ? iso : `${iso}Z`;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 16).replace("T", " ");
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(
+    d.getMinutes()
+  )}`;
+}
+
 function teachersToText(teachers: Record<string, string>): string {
   return Object.entries(teachers || {})
     .map(([k, v]) => `${k}=${v}`)
@@ -210,7 +223,18 @@ export function SettingsView({
   const [webhookUrl, setWebhookUrl] = useState("");
   const [webhookMeta, setWebhookMeta] = useState<WebhookConfig | null>(null);
   const [syncingDws, setSyncingDws] = useState(false);
-  const [dwsSyncBanner, setDwsSyncBanner] = useState<{ ok: boolean; text: string } | null>(null);
+  const [dwsSyncBanner, setDwsSyncBanner] = useState<{
+    ok: boolean;
+    text: string;
+    at?: string;
+  } | null>(() => {
+    try {
+      const raw = localStorage.getItem(DWS_SYNC_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
   const [savingDt, setSavingDt] = useState(false);
 
   // Sub-tab 5: Backend & Migration
@@ -599,12 +623,24 @@ export function SettingsView({
           : count > 0
           ? `同步成功：新入库 ${count} 条作业/通知记录`
           : res?.message || "同步完成：暂无新消息（已是最新）";
-      setDwsSyncBanner({ ok, text: summary });
+      const nextBanner = { ok, text: summary, at: new Date().toISOString() };
+      setDwsSyncBanner(nextBanner);
+      try {
+        localStorage.setItem(DWS_SYNC_STORAGE_KEY, JSON.stringify(nextBanner));
+      } catch {
+        // ignore
+      }
       onToast(summary, ok ? "ok" : "err");
       await loadWebhookConfig();
     } catch (err) {
       const msg = err instanceof Error ? err.message : "同步失败";
-      setDwsSyncBanner({ ok: false, text: `同步失败：${msg}` });
+      const nextBanner = { ok: false, text: `同步失败：${msg}`, at: new Date().toISOString() };
+      setDwsSyncBanner(nextBanner);
+      try {
+        localStorage.setItem(DWS_SYNC_STORAGE_KEY, JSON.stringify(nextBanner));
+      } catch {
+        // ignore
+      }
       onToast(msg, "err");
     } finally {
       setSyncingDws(false);
@@ -1308,11 +1344,14 @@ export function SettingsView({
                 <div
                   className={
                     dwsSyncBanner.ok
-                      ? "rounded-lg border border-blue-200 bg-accent/60 px-3.5 py-2 text-xs text-accent-foreground"
-                      : "rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-destructive"
+                      ? "rounded-lg border border-blue-200 bg-accent/60 px-3.5 py-2 text-xs text-accent-foreground flex items-center justify-between gap-2"
+                      : "rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-destructive flex items-center justify-between gap-2"
                   }
                 >
-                  {dwsSyncBanner.text}
+                  <span>{dwsSyncBanner.text}</span>
+                  {dwsSyncBanner.at && (
+                    <span className="opacity-75 shrink-0">{formatLocalTime(dwsSyncBanner.at)}</span>
+                  )}
                 </div>
               )}
 
@@ -1339,7 +1378,7 @@ export function SettingsView({
                         <Badge variant="outline">{src.status || "已配置"}</Badge>
                       </div>
                       <span className="text-muted-foreground">
-                        上次成功：{src.last_success_at ? src.last_success_at.slice(0, 16).replace("T", " ") : "暂无"}
+                        上次成功：{formatLocalTime(src.last_success_at)}
                       </span>
                     </div>
                   ))}
@@ -1360,9 +1399,7 @@ export function SettingsView({
                     <span className="truncate">{latestAlert.summary}</span>
                   </div>
                   <span className="text-muted-foreground shrink-0">
-                    {latestAlert.created_at
-                      ? latestAlert.created_at.slice(0, 16).replace("T", " ")
-                      : "最近推送"}
+                    {formatLocalTime(latestAlert.created_at)}
                   </span>
                 </div>
               )}
