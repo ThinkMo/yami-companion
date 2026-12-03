@@ -6,17 +6,15 @@ import {
   Download,
   Eye,
   EyeOff,
-  Heart,
-  Home,
   Plus,
   RefreshCw,
   Save,
   Send,
-  Sparkles,
   Trash2,
   Upload,
   UserPlus,
 } from "lucide-react";
+import { PetHousePanel } from "@/components/PetHousePanel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -40,11 +38,13 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { apiFetch, getStudentId, type PetSummary, type RoutineItem, type Student } from "@/lib/api";
+import { apiFetch, getStudentId, type RoutineItem, type Student } from "@/lib/api";
 
 interface SettingsViewProps {
   student: Student | null;
   students: Student[];
+  activeSubTab: string;
+  onSubTabChange: (sub: string) => void;
   onRefreshStudents: () => Promise<unknown>;
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }
@@ -147,6 +147,8 @@ function textToTeachers(raw: string): Record<string, string> {
 export function SettingsView({
   student,
   students,
+  activeSubTab,
+  onSubTabChange,
   onRefreshStudents,
   onToast,
 }: SettingsViewProps) {
@@ -199,11 +201,6 @@ export function SettingsView({
   const [syncingDws, setSyncingDws] = useState(false);
   const [savingDt, setSavingDt] = useState(false);
 
-  // Sub-tab 4: Pet House
-  const [pet, setPet] = useState<PetSummary | null>(null);
-  const [petNameInput, setPetNameInput] = useState("");
-  const [petBreedInput, setPetBreedInput] = useState("星云小龙");
-
   // Sub-tab 5: Backend & Migration
   const [caps, setCaps] = useState<CapabilitiesInfo | null>(null);
   const [importing, setImporting] = useState(false);
@@ -233,18 +230,6 @@ export function SettingsView({
       setClassGroups(Array.isArray(w.class_groups) ? w.class_groups : []);
       setQuietStart(w.quiet_start || "21:00");
       setQuietEnd(w.quiet_end || "07:30");
-    } catch {
-      // ignore
-    }
-  }
-
-  async function loadPet() {
-    if (!studentId) return;
-    try {
-      const p = await apiFetch<PetSummary>(`/v1/guardian/students/${studentId}/pet`);
-      setPet(p);
-      if (p?.pet_name) setPetNameInput(p.pet_name);
-      if (p?.breed_name) setPetBreedInput(p.breed_name);
     } catch {
       // ignore
     }
@@ -280,7 +265,6 @@ export function SettingsView({
 
     loadWebhookConfig();
     loadDevices();
-    loadPet();
 
     apiFetch<CapabilitiesInfo>("/v1/capabilities")
       .then((c) => setCaps(c))
@@ -494,46 +478,6 @@ export function SettingsView({
     }
   }
 
-  async function handleSavePet(e: React.FormEvent) {
-    e.preventDefault();
-    if (!studentId) return;
-    try {
-      await apiFetch(`/v1/guardian/students/${studentId}/pet`, {
-        method: "PATCH",
-        body: JSON.stringify({
-          pet_name: petNameInput.trim() || "暖暖",
-          breed: petBreedInput,
-        }),
-      });
-      onToast("宠物信息已更新并同步至 Mosaico");
-      await loadPet();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "更新失败", "err");
-    }
-  }
-
-  async function petAction(action: "feed" | "play" | "upgrade" | "recall") {
-    if (!studentId) return;
-    try {
-      await apiFetch(`/v1/guardian/students/${studentId}/pet/${action}`, {
-        method: "POST",
-        body: action === "feed" ? JSON.stringify({ food: "能量星果" }) : undefined,
-      });
-      onToast(
-        action === "feed"
-          ? "已喂食宠物"
-          : action === "play"
-          ? "已陪伴玩耍"
-          : action === "upgrade"
-          ? "宠物小屋已升级"
-          : "宠物已开心回家"
-      );
-      await loadPet();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "操作失败", "err");
-    }
-  }
-
   async function exportBundle() {
     try {
       const data = await apiFetch<unknown>("/v1/guardian/family/export");
@@ -589,7 +533,7 @@ export function SettingsView({
         </Button>
       </div>
 
-      <Tabs defaultValue="profile" className="w-full">
+      <Tabs value={activeSubTab} onValueChange={onSubTabChange} className="w-full">
         <TabsList className="flex-wrap h-auto">
           <TabsTrigger value="profile">孩子档案</TabsTrigger>
           <TabsTrigger value="schedule">课表与定时提醒</TabsTrigger>
@@ -1162,99 +1106,11 @@ export function SettingsView({
 
         {/* Sub-tab 4: Pet House */}
         <TabsContent value="pet">
-          <Card>
-            <CardHeader>
-              <CardTitle className="flex items-center gap-1.5">
-                <Sparkles className="size-4 text-primary" />
-                芽米宠物小屋（{student?.name || "孩子"}）
-              </CardTitle>
-              <CardDescription>
-                孩子完成作业或番茄钟自动获得宠粮币，可更换 9 种桌宠形象并实时同步至 Mosaico
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="flex flex-col gap-5">
-              {pet && (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div className="rounded-lg border border-border p-3">
-                    <span className="text-xs text-muted-foreground">宠粮币</span>
-                    <div className="text-lg font-semibold tabular-nums mt-0.5">{pet.coins ?? 0}</div>
-                  </div>
-                  <div className="rounded-lg border border-border p-3">
-                    <span className="text-xs text-muted-foreground">饱食度</span>
-                    <div className="text-lg font-semibold tabular-nums mt-0.5">
-                      {pet.hunger ?? 0}%
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-border p-3">
-                    <span className="text-xs text-muted-foreground">开心度</span>
-                    <div className="text-lg font-semibold tabular-nums mt-0.5">
-                      {pet.happiness ?? 0}%
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-border p-3">
-                    <span className="text-xs text-muted-foreground">小屋等级</span>
-                    <div className="text-sm font-semibold mt-1 truncate">
-                      {pet.habitat_name || "温暖小窝"}
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              <div className="flex flex-wrap gap-2">
-                <Button size="sm" variant="outline" onClick={() => petAction("feed")}>
-                  喂食 (10币)
-                </Button>
-                <Button size="sm" variant="outline" onClick={() => petAction("play")}>
-                  <Heart className="size-3.5" />
-                  陪它玩
-                </Button>
-                <Button size="sm" variant="outline" onClick={() => petAction("upgrade")}>
-                  <Home className="size-3.5" />
-                  升级小屋
-                </Button>
-                {pet?.is_runaway && (
-                  <Button size="sm" onClick={() => petAction("recall")}>
-                    召回离家宠物 (100币)
-                  </Button>
-                )}
-              </div>
-
-              <Separator />
-
-              <form onSubmit={handleSavePet} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
-                <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="pet-name">宠物昵称</Label>
-                  <Input
-                    id="pet-name"
-                    value={petNameInput}
-                    onChange={(e) => setPetNameInput(e.target.value)}
-                    placeholder="例如：暖暖"
-                  />
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  <Label>桌宠品种（9款）</Label>
-                  <Select value={petBreedInput} onValueChange={setPetBreedInput}>
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectGroup>
-                        {PET_BREEDS.map((b) => (
-                          <SelectItem key={b} value={b}>
-                            {b}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <Button type="submit" size="sm">
-                  <Save className="size-3.5" />
-                  保存并同步桌宠
-                </Button>
-              </form>
-            </CardContent>
-          </Card>
+          <PetHousePanel
+            studentId={studentId}
+            studentName={student?.name || "孩子"}
+            onToast={onToast}
+          />
         </TabsContent>
 
         {/* Sub-tab 5: Backend & Migration */}

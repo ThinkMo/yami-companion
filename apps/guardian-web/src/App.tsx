@@ -46,6 +46,28 @@ import {
 import { cn } from "@/lib/utils";
 
 type NavTab = "today" | "growth" | "skills" | "settings";
+const VALID_TABS: NavTab[] = ["today", "growth", "skills", "settings"];
+const VALID_SETTINGS_TABS = ["profile", "schedule", "devices", "pet", "backend"] as const;
+type SettingsSubTab = (typeof VALID_SETTINGS_TABS)[number];
+
+const STUDENT_STORAGE_KEY = "yami_guardian_selected_student";
+
+function parseHashRoute(): { tab: NavTab; settingsSub: SettingsSubTab } {
+  const raw = (window.location.hash || "").replace(/^#\/?/, "");
+  const [first, second] = raw.split("/");
+  const tab: NavTab = VALID_TABS.includes(first as NavTab) ? (first as NavTab) : "today";
+  const settingsSub: SettingsSubTab = VALID_SETTINGS_TABS.includes(second as SettingsSubTab)
+    ? (second as SettingsSubTab)
+    : "profile";
+  return { tab, settingsSub };
+}
+
+function writeHashRoute(tab: NavTab, settingsSub?: SettingsSubTab) {
+  const next = tab === "settings" ? `#/settings/${settingsSub || "profile"}` : `#/${tab}`;
+  if (window.location.hash !== next) {
+    window.history.replaceState(null, "", next);
+  }
+}
 
 const NAV_ITEMS: Array<{ key: NavTab; label: string; icon: typeof CalendarCheck2 }> = [
   { key: "today", label: "今日", icon: CalendarCheck2 },
@@ -66,10 +88,55 @@ export function App() {
   const [needsAuth, setNeedsAuth] = useState(false);
   const [accountName, setAccountName] = useState("家长");
 
-  const [tab, setTab] = useState<NavTab>("today");
+  const initialRoute = parseHashRoute();
+  const [tab, setTabState] = useState<NavTab>(initialRoute.tab);
+  const [settingsSubTab, setSettingsSubTabState] = useState<SettingsSubTab>(
+    initialRoute.settingsSub
+  );
   const [students, setStudents] = useState<Student[]>([]);
-  const [studentId, setStudentId] = useState<string>("");
+  const [studentId, setStudentIdState] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STUDENT_STORAGE_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
   const [selectedDate, setSelectedDate] = useState<string>(todayIso());
+
+  const setStudentId = useCallback((updater: string | ((prev: string) => string)) => {
+    setStudentIdState((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      try {
+        if (next) localStorage.setItem(STUDENT_STORAGE_KEY, next);
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const setTab = useCallback(
+    (next: NavTab) => {
+      setTabState(next);
+      writeHashRoute(next, settingsSubTab);
+    },
+    [settingsSubTab]
+  );
+
+  const setSettingsSubTab = useCallback((next: SettingsSubTab) => {
+    setSettingsSubTabState(next);
+    writeHashRoute("settings", next);
+  }, []);
+
+  useEffect(() => {
+    const onHash = () => {
+      const parsed = parseHashRoute();
+      setTabState(parsed.tab);
+      setSettingsSubTabState(parsed.settingsSub);
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
 
   const [today, setToday] = useState<TodayResponse | null>(null);
   const [customTasks, setCustomTasks] = useState<CustomTaskItem[]>([]);
@@ -356,6 +423,8 @@ export function App() {
             <SettingsView
               student={currentStudent}
               students={students}
+              activeSubTab={settingsSubTab}
+              onSubTabChange={(sub) => setSettingsSubTab(sub as SettingsSubTab)}
               onRefreshStudents={loadStudents}
               onToast={showToast}
             />
