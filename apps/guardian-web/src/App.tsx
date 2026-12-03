@@ -219,14 +219,16 @@ export function App() {
         apiFetch<CustomTaskItem[]>(`/v1/guardian/students/${studentId}/custom-tasks`).catch(
           () => []
         ),
-        apiFetch<PetSummary>(`/v1/guardian/students/${studentId}/pet`).catch(() => null),
+        apiFetch<{ pet?: PetSummary } | PetSummary>(
+          `/v1/guardian/students/${studentId}/pet`
+        ).catch(() => null),
         apiFetch<GrowthAnalytics>(
           `/v1/guardian/students/${studentId}/growth/analytics?month=${encodeURIComponent(monthParam)}`
         ).catch(() => null),
       ]);
       setToday(res);
       setCustomTasks(Array.isArray(ctRes) ? ctRes : []);
-      setPet(petRes);
+      setPet(petRes && "pet" in petRes && petRes.pet ? petRes.pet : (petRes as PetSummary | null));
       if (calRes?.monthly_calendar?.days) {
         setActiveDates(
           calRes.monthly_calendar.days

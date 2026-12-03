@@ -622,7 +622,7 @@ export function TodayView({
               <div className="flex items-center justify-between">
                 <span className="text-muted-foreground">当前宠物</span>
                 <span className="font-medium">
-                  {pet.pet_name || "暖暖"} ({pet.breed_name || "桌宠"})
+                  {pet.pet_name || "暖暖"} ({pet.breed_cn || pet.breed_name || "桌宠"})
                 </span>
               </div>
               <div className="flex items-center justify-between">

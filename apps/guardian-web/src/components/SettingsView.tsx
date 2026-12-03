@@ -118,8 +118,10 @@ interface BoundDevice {
 interface CapabilitiesInfo {
   profile?: string;
   llm_provider?: string;
-  vision_provider?: string;
   voice_provider?: string;
+  cloud_tts_enabled?: boolean;
+  cloud_asr_enabled?: boolean;
+  mcp_enabled?: boolean;
   migration_supported?: boolean;
 }
 
@@ -1125,9 +1127,12 @@ export function SettingsView({
             </CardHeader>
             <CardContent className="flex flex-wrap gap-2">
               <Badge variant="accent">模式：{caps?.profile || "local"}</Badge>
-              <Badge variant="outline">LLM：{caps?.llm_provider || "已配置"}</Badge>
-              <Badge variant="outline">视觉：{caps?.vision_provider || "已配置"}</Badge>
-              <Badge variant="outline">语音：{caps?.voice_provider || "已配置"}</Badge>
+              <Badge variant="outline">LLM：{caps?.llm_provider || "未配置"}</Badge>
+              <Badge variant="outline">语音：{caps?.voice_provider || "local"}</Badge>
+              <Badge variant="outline">
+                云端 ASR/TTS：{caps?.cloud_asr_enabled || caps?.cloud_tts_enabled ? "已开启" : "本地降级"}
+              </Badge>
+              {caps?.mcp_enabled && <Badge variant="success">WorkBuddy MCP 已就绪</Badge>}
             </CardContent>
           </Card>
 

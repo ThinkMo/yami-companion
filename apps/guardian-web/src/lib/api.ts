@@ -156,11 +156,13 @@ export interface CustomTaskItem {
 }
 
 export interface PetSummary {
+  breed_cn?: string;
   breed_name?: string;
   pet_name?: string;
   coins?: number;
   hunger?: number;
   happiness?: number;
+  habitat_lv?: number;
   habitat_name?: string;
   is_runaway?: boolean;
 }

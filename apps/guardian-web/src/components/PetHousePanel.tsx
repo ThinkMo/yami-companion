@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Heart, Home, Save, Sparkles, Utensils } from "lucide-react";
+import { Coins, Heart, Home, Save, Sparkles, Utensils } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -68,6 +68,23 @@ interface PetHousePanelProps {
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }
 
+interface PetActionResponse {
+  pet?: PetProfileData;
+  fed?: boolean;
+  played?: boolean;
+  upgraded?: boolean;
+  recalled?: boolean;
+  adopted?: boolean;
+  message?: string;
+}
+
+function unwrapPet(res: PetActionResponse | PetProfileData | null | undefined): PetProfileData | null {
+  if (!res) return null;
+  if ("pet" in res && res.pet) return res.pet;
+  if ("breed" in res) return res as PetProfileData;
+  return null;
+}
+
 export function PetHousePanel({ studentId, studentName, onToast }: PetHousePanelProps) {
   const [pet, setPet] = useState<PetProfileData | null>(null);
   const [loading, setLoading] = useState(false);
@@ -83,10 +100,13 @@ export function PetHousePanel({ studentId, studentName, onToast }: PetHousePanel
     if (!studentId) return;
     setLoading(true);
     try {
-      const data = await apiFetch<PetProfileData>(`/v1/guardian/students/${studentId}/pet`);
-      setPet(data);
-      setPetNameInput(data.pet_name || "暖暖");
-      setSelectedBreed(data.breed || "nebula_dragon");
+      const res = await apiFetch<PetActionResponse>(`/v1/guardian/students/${studentId}/pet`);
+      const data = unwrapPet(res);
+      if (data) {
+        setPet(data);
+        setPetNameInput(data.pet_name || "暖暖");
+        setSelectedBreed(data.breed || "nebula_dragon");
+      }
     } catch (e) {
       onToast(e instanceof Error ? e.message : "加载宠物小屋失败", "err");
     } finally {
@@ -149,27 +169,37 @@ export function PetHousePanel({ studentId, studentName, onToast }: PetHousePanel
   async function handleFeed(food: PetFoodSlot) {
     if (!studentId) return;
     try {
-      const updated = await apiFetch<PetProfileData>(`/v1/guardian/students/${studentId}/pet/feed`, {
+      const res = await apiFetch<PetActionResponse>(`/v1/guardian/students/${studentId}/pet/feed`, {
         method: "POST",
         body: JSON.stringify({ food: food.label }),
       });
-      setPet(updated);
+      const updated = unwrapPet(res);
+      if (updated) setPet(updated);
+      if (res.fed === false) {
+        onToast(res.message || "宠粮币不足，先完成一项作业赚取宠粮币吧", "err");
+        return;
+      }
       triggerBurst(`+${food.hunger} 饱食 · +${food.happy} 开心`);
       onToast(`已喂食「${food.label}」`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "宠粮币不足或喂食失败", "err");
+      onToast(err instanceof Error ? err.message : "喂食失败", "err");
     }
   }
 
   async function handlePlay() {
     if (!studentId) return;
     try {
-      const updated = await apiFetch<PetProfileData>(`/v1/guardian/students/${studentId}/pet/play`, {
+      const res = await apiFetch<PetActionResponse>(`/v1/guardian/students/${studentId}/pet/play`, {
         method: "POST",
       });
-      setPet(updated);
+      const updated = unwrapPet(res);
+      if (updated) setPet(updated);
+      if (res.played === false) {
+        onToast(res.message || "互动未成功", "err");
+        return;
+      }
       triggerBurst("开心 +10 ♥");
-      onToast("宠物超开心！");
+      onToast(res.message || "宠物超开心！");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "互动失败", "err");
     }
@@ -178,13 +208,18 @@ export function PetHousePanel({ studentId, studentName, onToast }: PetHousePanel
   async function handleUpgrade() {
     if (!studentId) return;
     try {
-      const updated = await apiFetch<PetProfileData>(
+      const res = await apiFetch<PetActionResponse>(
         `/v1/guardian/students/${studentId}/pet/upgrade`,
         { method: "POST" }
       );
-      setPet(updated);
-      triggerBurst(`升级到 Lv.${updated.habitat_lv}!`);
-      onToast(`小屋已升级为「${updated.habitat_name}」`);
+      const updated = unwrapPet(res);
+      if (updated) setPet(updated);
+      if (res.upgraded === false) {
+        onToast(res.message || "宠粮币不足，无法升级", "err");
+        return;
+      }
+      triggerBurst(`升级到 Lv.${updated?.habitat_lv ?? ""}!`);
+      onToast(res.message || `小屋已升级为「${updated?.habitat_name || ""}」`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "升级失败", "err");
     }
@@ -193,13 +228,18 @@ export function PetHousePanel({ studentId, studentName, onToast }: PetHousePanel
   async function handleRecall() {
     if (!studentId) return;
     try {
-      const updated = await apiFetch<PetProfileData>(
+      const res = await apiFetch<PetActionResponse>(
         `/v1/guardian/students/${studentId}/pet/recall`,
         { method: "POST" }
       );
-      setPet(updated);
+      const updated = unwrapPet(res);
+      if (updated) setPet(updated);
+      if (res.recalled === false) {
+        onToast(res.message || "宠粮币不足，无法召回", "err");
+        return;
+      }
       triggerBurst("欢迎回家 ♥");
-      onToast("宠物已回到温暖小窝！");
+      onToast(res.message || "宠物已回到温暖小窝！");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "召回失败", "err");
     }
@@ -210,14 +250,15 @@ export function PetHousePanel({ studentId, studentName, onToast }: PetHousePanel
     if (!studentId) return;
     setSaving(true);
     try {
-      const updated = await apiFetch<PetProfileData>(`/v1/guardian/students/${studentId}/pet`, {
+      const res = await apiFetch<PetActionResponse>(`/v1/guardian/students/${studentId}/pet`, {
         method: "PATCH",
         body: JSON.stringify({
           pet_name: petNameInput.trim() || "暖暖",
           breed: selectedBreed,
         }),
       });
-      setPet(updated);
+      const updated = unwrapPet(res);
+      if (updated) setPet(updated);
       onToast("宠物档案已保存并实时同步至 Mosaico");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "保存失败", "err");
@@ -248,7 +289,10 @@ export function PetHousePanel({ studentId, studentName, onToast }: PetHousePanel
         </div>
         {pet && (
           <Badge variant={pet.is_runaway ? "destructive" : "accent"}>
-            {pet.status_pill_text || (pet.is_runaway ? "离家出走中" : `Lv.${pet.habitat_lv} ${pet.habitat_name}`)}
+            {pet.status_pill_text ||
+              (pet.is_runaway
+                ? "离家出走中"
+                : `Lv.${pet.habitat_lv ?? 1} ${pet.habitat_name || "温馨小窝"}`)}
           </Badge>
         )}
       </CardHeader>
@@ -270,8 +314,9 @@ export function PetHousePanel({ studentId, studentName, onToast }: PetHousePanel
                     <span className="rounded-full bg-white/90 backdrop-blur px-2.5 py-1 text-xs font-semibold text-zinc-900 shadow-xs">
                       {petNameInput || pet?.pet_name || "暖暖"} · {activeBreedMeta.name}
                     </span>
-                    <span className="rounded-full bg-amber-50/95 border border-amber-200 px-2.5 py-1 text-xs font-semibold text-amber-800 tabular-nums shadow-xs">
-                      🪙 {pet?.coins ?? 0}
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-50/95 border border-amber-200 px-2.5 py-1 text-xs font-semibold text-amber-800 tabular-nums shadow-xs">
+                      <Coins className="size-3.5 text-amber-600" />
+                      {pet?.coins ?? 0}
                     </span>
                   </div>
 
