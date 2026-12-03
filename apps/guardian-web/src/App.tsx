@@ -101,7 +101,7 @@ export function App() {
       return "";
     }
   });
-  const [selectedDate, setSelectedDate] = useState<string>(todayIso());
+  const [selectedDate, setSelectedDate] = useState<string>("");
 
   const setStudentId = useCallback((updater: string | ((prev: string) => string)) => {
     setStudentIdState((prev) => {
@@ -213,8 +213,7 @@ export function App() {
     setLoading(true);
     try {
       const qs = selectedDate ? `?target_date=${encodeURIComponent(selectedDate)}` : "";
-      const monthParam = (selectedDate || todayIso()).slice(0, 7);
-      const [res, ctRes, petRes, calRes] = await Promise.all([
+      const [res, ctRes, petRes] = await Promise.all([
         apiFetch<TodayResponse>(`/v1/guardian/students/${studentId}/today${qs}`),
         apiFetch<CustomTaskItem[]>(`/v1/guardian/students/${studentId}/custom-tasks`).catch(
           () => []
@@ -222,13 +221,14 @@ export function App() {
         apiFetch<{ pet?: PetSummary } | PetSummary>(
           `/v1/guardian/students/${studentId}/pet`
         ).catch(() => null),
-        apiFetch<GrowthAnalytics>(
-          `/v1/guardian/students/${studentId}/growth/analytics?month=${encodeURIComponent(monthParam)}`
-        ).catch(() => null),
       ]);
       setToday(res);
       setCustomTasks(Array.isArray(ctRes) ? ctRes : []);
       setPet(petRes && "pet" in petRes && petRes.pet ? petRes.pet : (petRes as PetSummary | null));
+      const monthParam = (selectedDate || res?.today_date || todayIso()).slice(0, 7);
+      const calRes = await apiFetch<GrowthAnalytics>(
+        `/v1/guardian/students/${studentId}/growth/analytics?month=${encodeURIComponent(monthParam)}`
+      ).catch(() => null);
       if (calRes?.monthly_calendar?.days) {
         setActiveDates(
           calRes.monthly_calendar.days
@@ -322,7 +322,7 @@ export function App() {
               value={studentId}
               onValueChange={(val) => {
                 setStudentId(val);
-                setSelectedDate(todayIso());
+                setSelectedDate("");
               }}
             >
               <SelectTrigger className="w-[148px] h-8 text-xs">

@@ -90,12 +90,24 @@ export function TodayView({
   const [customTitle, setCustomTitle] = useState("");
   const [customCadence, setCustomCadence] = useState<"once" | "daily" | "weekdays">("once");
 
-  const todayStr = todayIsoLocal();
+  const todayStr = today?.today_date || todayIsoLocal();
   const activeDate = selectedDate || today?.selected_date || todayStr;
   const [calMonth, setCalMonth] = useState(() => {
     const parts = activeDate.split("-").map(Number);
     return { y: parts[0] || new Date().getFullYear(), m: (parts[1] || 1) - 1 };
   });
+
+  useEffect(() => {
+    if (!activeDate) return;
+    const parts = activeDate.split("-").map(Number);
+    if (parts.length === 3 && parts[0] && parts[1]) {
+      setCalMonth((prev) =>
+        prev.y === parts[0] && prev.m === parts[1] - 1
+          ? prev
+          : { y: parts[0], m: parts[1] - 1 }
+      );
+    }
+  }, [activeDate]);
 
   const [monthActiveDates, setMonthActiveDates] = useState<string[]>(activeDates || []);
   useEffect(() => {
@@ -339,7 +351,7 @@ export function TodayView({
               <CardDescription>来自钉钉班级群自动同步或家长补录，按教材单元自动关联</CardDescription>
             </div>
             {activeDate !== todayStr && (
-              <Button variant="ghost" size="sm" onClick={() => onSelectDate(todayStr)}>
+              <Button variant="ghost" size="sm" onClick={() => onSelectDate("")}>
                 回到今日
               </Button>
             )}
@@ -694,7 +706,7 @@ export function TodayView({
                 <button
                   type="button"
                   className="text-primary font-medium hover:underline cursor-pointer"
-                  onClick={() => onSelectDate(todayStr)}
+                  onClick={() => onSelectDate("")}
                 >
                   回今日
                 </button>

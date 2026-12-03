@@ -1116,9 +1116,14 @@ export function SettingsView({
           <Card>
             <CardHeader className="flex-row items-center justify-between space-y-0">
               <div className="flex flex-col gap-1">
-                <CardTitle>钉钉集成配置（家校本 / 班级群 / 家庭私群）</CardTitle>
+                <CardTitle className="flex items-center gap-2">
+                  钉钉集成配置（家校本 / 班级群 / 家庭私群）
+                  <Badge variant="secondary" className="font-normal">
+                    家庭共享配置
+                  </Badge>
+                </CardTitle>
                 <CardDescription>
-                  配置钉钉机器人凭证、班级群/家校本自动同步会话、静默时段与提醒 Webhook
+                  全家共用同一套钉钉机器人与家校本同步通道，系统按多孩分流规则自动路由给「{student?.name || "对应孩子"}」
                 </CardDescription>
               </div>
               <Button variant="ghost" size="sm" onClick={loadWebhookConfig}>
