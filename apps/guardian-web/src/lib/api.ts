@@ -42,6 +42,49 @@ export class ApiError extends Error {
   }
 }
 
+const ERROR_MESSAGES_ZH: Record<string, string> = {
+  invalid_credentials: "账号或密码不正确，请检查后重试",
+  account_already_exists: "该账号已注册，请直接登录",
+  user_not_found: "账号不存在",
+  unauthorized: "登录已失效，请重新登录",
+  pairing_code_invalid: "配对码无效或已过期",
+  pairing_code_expired: "配对码已过期，请在 Mosaico 上查看最新配对码",
+};
+
+function extractErrorDetail(data: unknown, status: number): string {
+  if (typeof data === "string" && data.trim()) {
+    return ERROR_MESSAGES_ZH[data.trim()] || data.trim();
+  }
+  if (typeof data === "object" && data !== null && "detail" in data) {
+    const raw = (data as { detail: unknown }).detail;
+    if (typeof raw === "string") {
+      return ERROR_MESSAGES_ZH[raw] || raw;
+    }
+    if (Array.isArray(raw)) {
+      const parts = raw
+        .map((item) => {
+          if (typeof item === "string") return item;
+          if (item && typeof item === "object") {
+            const obj = item as { loc?: unknown[]; msg?: string };
+            const field = Array.isArray(obj.loc) ? obj.loc[obj.loc.length - 1] : "";
+            return field ? `${String(field)}: ${obj.msg || "格式有误"}` : obj.msg || "参数校验失败";
+          }
+          return "";
+        })
+        .filter(Boolean);
+      if (parts.length > 0) return parts.join("；");
+    }
+    if (raw && typeof raw === "object") {
+      try {
+        return JSON.stringify(raw);
+      } catch {
+        return `请求失败 (${status})`;
+      }
+    }
+  }
+  return `请求失败 (HTTP ${status})`;
+}
+
 export async function apiFetch<T = unknown>(
   path: string,
   options: RequestInit = {}
@@ -67,13 +110,7 @@ export async function apiFetch<T = unknown>(
     }
   }
   if (!resp.ok) {
-    const detail =
-      typeof data === "object" && data !== null && "detail" in data
-        ? String((data as { detail: unknown }).detail)
-        : typeof data === "string"
-        ? data
-        : `HTTP ${resp.status}`;
-    throw new ApiError(resp.status, detail);
+    throw new ApiError(resp.status, extractErrorDetail(data, resp.status));
   }
   return data as T;
 }

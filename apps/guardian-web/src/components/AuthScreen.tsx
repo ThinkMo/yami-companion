@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Sparkles } from "lucide-react";
+import { Eye, EyeOff, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -11,9 +11,15 @@ interface AuthScreenProps {
   onSuccess: () => Promise<void>;
 }
 
+interface AuthResponse {
+  access_token: string;
+  family?: { id: string; name?: string };
+}
+
 export function AuthScreen({ onSuccess }: AuthScreenProps) {
-  const [username, setUsername] = useState("");
+  const [account, setAccount] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [familyName, setFamilyName] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
@@ -23,11 +29,11 @@ export function AuthScreen({ onSuccess }: AuthScreenProps) {
     setErr("");
     setBusy(true);
     try {
-      const res = await apiFetch<{ token: string; family_id?: string }>("/v1/auth/login", {
+      const res = await apiFetch<AuthResponse>("/v1/auth/login", {
         method: "POST",
-        body: JSON.stringify({ username: username.trim(), password }),
+        body: JSON.stringify({ account: account.trim(), password }),
       });
-      setStoredAuth(res.token, res.family_id || null);
+      setStoredAuth(res.access_token, res.family?.id || null);
       await onSuccess();
     } catch (e) {
       setErr(e instanceof Error ? e.message : "登录失败");
@@ -39,17 +45,21 @@ export function AuthScreen({ onSuccess }: AuthScreenProps) {
   async function handleRegister(e: React.FormEvent) {
     e.preventDefault();
     setErr("");
+    if (password.length < 6) {
+      setErr("密码长度至少需要 6 位");
+      return;
+    }
     setBusy(true);
     try {
-      const res = await apiFetch<{ token: string; family_id?: string }>("/v1/auth/register", {
+      const res = await apiFetch<AuthResponse>("/v1/auth/register", {
         method: "POST",
         body: JSON.stringify({
-          username: username.trim(),
+          account: account.trim(),
           password,
-          family_name: familyName.trim() || `${username.trim()}的家`,
+          family_name: familyName.trim() || `${account.trim()}的家`,
         }),
       });
-      setStoredAuth(res.token, res.family_id || null);
+      setStoredAuth(res.access_token, res.family?.id || null);
       await onSuccess();
     } catch (e) {
       setErr(e instanceof Error ? e.message : "注册失败");
@@ -69,7 +79,12 @@ export function AuthScreen({ onSuccess }: AuthScreenProps) {
           <CardDescription>登录或创建家庭账号，管理孩子学习与 Mosaico 桌宠</CardDescription>
         </CardHeader>
         <CardContent>
-          <Tabs defaultValue="login">
+          <Tabs
+            defaultValue="login"
+            onValueChange={() => {
+              setErr("");
+            }}
+          >
             <TabsList className="grid w-full grid-cols-2">
               <TabsTrigger value="login">登录</TabsTrigger>
               <TabsTrigger value="register">注册家庭</TabsTrigger>
@@ -80,23 +95,37 @@ export function AuthScreen({ onSuccess }: AuthScreenProps) {
                   <Label htmlFor="l-user">账号</Label>
                   <Input
                     id="l-user"
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
+                    value={account}
+                    onChange={(e) => setAccount(e.target.value)}
                     placeholder="手机号或用户名"
+                    autoComplete="username"
                     required
                   />
                 </div>
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor="l-pass">密码</Label>
-                  <Input
-                    id="l-pass"
-                    type="password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    required
-                  />
+                  <div className="relative">
+                    <Input
+                      id="l-pass"
+                      type={showPassword ? "text" : "password"}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      autoComplete="current-password"
+                      className="pr-10"
+                      required
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? "隐藏密码" : "显示密码"}
+                      title={showPassword ? "隐藏密码" : "显示密码"}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 size-7 rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-secondary/80 transition-colors cursor-pointer"
+                    >
+                      {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                    </button>
+                  </div>
                 </div>
-                {err && <p className="text-xs text-destructive">{err}</p>}
+                {err && <p className="text-xs text-destructive leading-relaxed">{err}</p>}
                 <Button type="submit" disabled={busy} className="w-full">
                   {busy ? "登录中..." : "登录"}
                 </Button>
@@ -117,22 +146,38 @@ export function AuthScreen({ onSuccess }: AuthScreenProps) {
                   <Label htmlFor="r-user">家长账号</Label>
                   <Input
                     id="r-user"
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
+                    value={account}
+                    onChange={(e) => setAccount(e.target.value)}
+                    placeholder="手机号或用户名（至少3位）"
+                    autoComplete="username"
                     required
                   />
                 </div>
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor="r-pass">设置密码</Label>
-                  <Input
-                    id="r-pass"
-                    type="password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    required
-                  />
+                  <div className="relative">
+                    <Input
+                      id="r-pass"
+                      type={showPassword ? "text" : "password"}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="至少 6 位密码"
+                      autoComplete="new-password"
+                      className="pr-10"
+                      required
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? "隐藏密码" : "显示密码"}
+                      title={showPassword ? "隐藏密码" : "显示密码"}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 size-7 rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-secondary/80 transition-colors cursor-pointer"
+                    >
+                      {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                    </button>
+                  </div>
                 </div>
-                {err && <p className="text-xs text-destructive">{err}</p>}
+                {err && <p className="text-xs text-destructive leading-relaxed">{err}</p>}
                 <Button type="submit" disabled={busy} className="w-full">
                   {busy ? "创建中..." : "创建并进入"}
                 </Button>

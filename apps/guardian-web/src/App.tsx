@@ -102,8 +102,12 @@ export function App() {
     setBooting(true);
     try {
       try {
-        const me = await apiFetch<{ username?: string; family_id?: string }>("/v1/auth/me");
-        if (me?.username) setAccountName(me.username);
+        const me = await apiFetch<{
+          user?: { account?: string; display_name?: string };
+          family?: { id?: string };
+        }>("/v1/auth/me");
+        const label = me?.user?.display_name || me?.user?.account;
+        if (label) setAccountName(label);
       } catch (e) {
         if (e instanceof ApiError && e.status === 401) {
           // Check if local dev/workbuddy mode allows direct access
