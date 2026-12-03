@@ -300,9 +300,15 @@ def parse_and_ingest_raw_class_message(
         else:
             sub_mode = "paper_next_day"
 
-        due_at = now.replace(hour=12, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        if "今晚" in line or "今天" in line:
-            due_at = now.replace(hour=12, minute=30, second=0, microsecond=0)
+        from backend.services.task_ingestion import compute_local_due_at
+
+        due_at = compute_local_due_at(
+            db,
+            family_id,
+            published_at=now,
+            submission_mode=sub_mode,
+            content=line,
+        )
 
         msg_hash = hashlib.sha1(f"{conversation_id}:{subj}:{line}".encode("utf-8")).hexdigest()[:12]
         parsed_msgs.append(

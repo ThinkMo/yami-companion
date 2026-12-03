@@ -202,32 +202,32 @@ def dispatch_tool_call(db: Session, name: str, arguments: dict[str, Any]) -> dic
         }
 
     if name == "yami_add_assignment":
+        from backend.services.task_ingestion import upsert_learning_task
+
         fid, stu = _resolve_family_and_student(db, arguments.get("family_id"), arguments.get("student_id"))
         subject = str(arguments.get("subject") or "数学").strip()
         content = str(arguments.get("content") or "").strip()
         if len(content) < 2:
             raise ValueError("assignment_content_too_short")
-        now = datetime.now(timezone.utc)
-        asg_id = f"asg_{uuid.uuid4().hex[:10]}"
-        asg = Assignment(
-            id=asg_id,
+        is_notice = subject == "家校通知"
+        asg, created = upsert_learning_task(
+            db,
             family_id=fid,
             student_id=stu.id,
-            source_conversation_id="workbuddy_mcp",
-            source_message_id=f"wb_{asg_id}",
-            sender_id="workbuddy",
-            sender_name="WorkBuddy",
             subject=subject,
             content=content,
+            source_conversation_id="workbuddy_mcp",
+            sender_id="workbuddy",
+            sender_name="WorkBuddy",
             page_ref=(arguments.get("page_ref") or None),
-            submission_mode=str(arguments.get("submission_mode") or "paper_next_day"),
-            published_at=now,
-            expires_at=now + timedelta(days=7),
+            submission_mode=str(arguments.get("submission_mode") or ("unknown" if is_notice else "paper_next_day")),
+            needs_parent_confirm=is_notice,
+            unclear_reason="需家长确认或签字的家校通知" if is_notice else None,
+            commit=True,
         )
-        db.add(asg)
-        db.commit()
         return {
-            "created": True,
+            "created": created,
+            "deduplicated": not created,
             "assignment_id": asg.id,
             "student_id": stu.id,
             "student_name": stu.name,

@@ -212,6 +212,9 @@ def _stage_messages(
     db.commit()
 
 
+MAX_PARSE_RETRIES = 3
+
+
 def _process_pending(db: Session, family_id: str, group: DingTalkClassGroup):
     pending = list(db.scalars(
         select(DingTalkImport)
@@ -228,6 +231,7 @@ def _process_pending(db: Session, family_id: str, group: DingTalkClassGroup):
         if student is None or student.family_id != family_id:
             continue
         row_scope = dict(family_id=family_id, student_id=row.student_id, conversation_id=group.conversation_id)
+        attempts = int(message.get("_attempts") or 0)
         try:
             claimed = db.execute(update(DingTalkImport).filter_by(**row_scope, message_id=mid)
                                  .where(DingTalkImport.pending_message.is_not(None))
@@ -269,9 +273,30 @@ def _process_pending(db: Session, family_id: str, group: DingTalkClassGroup):
                 items.append({"message_id": mid, "student_id": student.id,
                               "conversation_id": group.conversation_id, "sender": sender,
                               "executed_actions": result["executed_actions"]})
-        except Exception:
+        except Exception as exc:
             db.rollback()
-            errors.append(f"{group.conversation_id} / {mid}：解析失败，等待重试")
+            next_attempts = attempts + 1
+            if next_attempts >= MAX_PARSE_RETRIES:
+                # Dead-letter after MAX_PARSE_RETRIES to prevent infinite LLM token burn
+                db.execute(
+                    update(DingTalkImport)
+                    .filter_by(**row_scope, message_id=mid)
+                    .values(pending_message=None)
+                )
+                db.commit()
+                logger.warning(
+                    "Dead-lettered DingTalk message %s/%s after %d failed attempts: %s",
+                    group.conversation_id, mid, next_attempts, exc,
+                )
+            else:
+                updated_msg = dict(message, _attempts=next_attempts)
+                db.execute(
+                    update(DingTalkImport)
+                    .filter_by(**row_scope, message_id=mid)
+                    .values(pending_message=updated_msg)
+                )
+                db.commit()
+                errors.append(f"{group.conversation_id} / {mid}：解析失败（第 {next_attempts}/{MAX_PARSE_RETRIES} 次），等待重试")
     return items, errors
 
 
@@ -359,6 +384,10 @@ def main() -> None:
             if args.once:
                 print(json.dumps(summary, ensure_ascii=False, indent=2))
                 return
+        except Exception:
+            logger.exception("dws_poller pass crashed; retrying after sleep")
+            if args.once:
+                raise
         finally:
             db.close()
         time.sleep(max(30, args.interval))

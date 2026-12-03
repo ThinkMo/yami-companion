@@ -37,6 +37,7 @@ SYSTEM_PROMPT = """你是「芽米伴学」家长端智能管家，正在钉钉�
   "reply_markdown": "面向家长的简洁清晰回复（Markdown，不要编造未入库的数据）",
   "actions": [
     {"type": "add_assignment", "subject": "数学/语文/英语/科学/其他", "content": "具体作业内容", "page_ref": "如P44或空", "submission_mode": "paper_next_day|dingtalk_online|none"},
+    {"type": "revise_assignment", "subject": "数学/语文/英语/科学/其他", "content": "更正后的完整作业内容", "page_ref": "如P44或空"},
     {"type": "add_todo", "subject": "家校通知", "content": "需家长签字/确认/回执的事项详情"},
     {"type": "add_praise", "subject": "数学/语文/英语/综合", "teacher_name": "如王老师", "title": "表扬主题", "content": "老师表扬或课堂表现原文"},
     {"type": "start_dictation", "utterance": "如：听写第3单元第4课组词"},
@@ -46,10 +47,11 @@ SYSTEM_PROMPT = """你是「芽米伴学」家长端智能管家，正在钉钉�
 }
 规则：
 1. 若图片或文字包含黑板各科作业（如语文/数学/英语），每个学科拆成独立的 add_assignment；空白栏不要生成。
-2. 若包含【需签字】家长会通知、回执、缴费、带物品等需要家长处理的家校通知，生成 add_todo（会进入家长端「待办」）。
-3. 若包含老师点名表扬或课堂表现反馈，生成 add_praise（会进入「教师表扬看板」）。
-4. 若家长只是查询作业/表扬/学习情况，actions 置为空数组 []，直接基于提供的学生实时上下文在 reply_markdown 中回答。
-5. 若家长明确要求清空旧作业/演示作业，生成 clear_assignments。
+2. 若老师对今天已布置的某科作业发出更正/删减/修改（如“更正：第5题不做”“改为第43页”），生成 revise_assignment 覆盖更新今天该科作业。
+3. 若包含【需签字】家长会通知、回执、缴费、带物品等需要家长处理的家校通知，生成 add_todo（会进入家长端「待办」）。
+4. 若包含老师点名表扬或课堂表现反馈，生成 add_praise（会进入「教师表扬看板」）。
+5. 若消息仅为无关闲聊、表情包、刷卡或纯查询，actions 置为空数组 []。
+6. 若家长明确要求清空旧作业/演示作业，生成 clear_assignments。
 """
 
 
@@ -262,14 +264,14 @@ def run_dingtalk_agent_turn(
                 raw, used_provider = hy.vision_analyze(
                     image_bytes=image_bytes,
                     mime_type=mime_type,
-                    system_prompt=DINGTALK_AGENT_SYSTEM_PROMPT,
+                    system_prompt=SYSTEM_PROMPT,
                     user_prompt=user_prompt,
                     max_tokens=1024,
                 )
             else:
                 raw, used_provider = hy.chat_completion(
                     [
-                        {"role": "system", "content": DINGTALK_AGENT_SYSTEM_PROMPT},
+                        {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": user_prompt},
                     ],
                     max_tokens=1024,
@@ -288,14 +290,14 @@ def run_dingtalk_agent_turn(
                 raw, used_provider = wb.vision_analyze(
                     image_bytes=image_bytes,
                     mime_type=mime_type,
-                    system_prompt=DINGTALK_AGENT_SYSTEM_PROMPT,
+                    system_prompt=SYSTEM_PROMPT,
                     user_prompt=user_prompt,
                     max_tokens=1024,
                 )
             else:
                 raw, used_provider = wb.chat_completion(
                     [
-                        {"role": "system", "content": DINGTALK_AGENT_SYSTEM_PROMPT},
+                        {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": user_prompt},
                     ],
                     max_tokens=1024,
@@ -337,31 +339,74 @@ def run_dingtalk_agent_turn(
         )
     )
 
+    from backend.services.task_ingestion import (
+        compute_local_due_at,
+        find_same_day_duplicate,
+        revise_same_day_assignment,
+    )
+
     for idx, act in enumerate(actions):
         if not isinstance(act, dict):
             continue
         atype = act.get("type")
-        if import_only and atype not in {"add_assignment", "add_todo", "add_praise"}:
+        if import_only and atype not in {"add_assignment", "revise_assignment", "add_todo", "add_praise"}:
             continue
         if atype == "clear_assignments":
             for a in existing_asgs:
                 db.delete(a)
-            db.commit()
+            if commit:
+                db.commit()
+            else:
+                db.flush()
             executed.append(f"已清空 {len(existing_asgs)} 条旧作业")
             existing_asgs = []
-        elif atype == "add_assignment":
+        elif atype == "revise_assignment":
             content = str(act.get("content") or "").strip()
             if not content:
                 continue
             subj = str(act.get("subject") or teacher_subject).strip()[:16]
             pref = str(act.get("page_ref") or "").strip()[:32] or None
-            if conversation_id == "dingtalk_agent" and _is_duplicate_assignment(existing_asgs, subj, content, pref):
+            pub_dt = message_published_at or now
+            revised_asg = revise_same_day_assignment(
+                db,
+                family_id=family_id,
+                student_id=student.id,
+                subject=subj,
+                new_content=content,
+                published_at=pub_dt,
+                source_message_id=f"rev_{uuid.uuid4().hex[:10]}_{idx}",
+                page_ref=pref,
+                commit=False,
+            )
+            if revised_asg is not None:
+                executed.append(f"已更正作业（v{revised_asg.version}）：{subj} · {content}")
+                continue
+            # If no existing same-day assignment found, treat as a new assignment below
+            atype = "add_assignment"
+
+        if atype == "add_assignment":
+            content = str(act.get("content") or "").strip()
+            if not content:
+                continue
+            subj = str(act.get("subject") or teacher_subject).strip()[:16]
+            pref = str(act.get("page_ref") or "").strip()[:32] or None
+            pub_dt = message_published_at or now
+            if find_same_day_duplicate(
+                db,
+                family_id=family_id,
+                student_id=student.id,
+                subject=subj,
+                content=content,
+                published_at=pub_dt,
+                page_ref=pref,
+                candidates=existing_asgs,
+            ) is not None:
                 executed.append(f"已存在相似作业，自动去重跳过：{subj} · {content[:24]}")
                 continue
             smode = str(act.get("submission_mode") or "paper_next_day").strip()
             if smode not in ("paper_next_day", "dingtalk_online", "photo_upload", "none", "unknown"):
                 smode = "paper_next_day"
-            pub_dt = message_published_at or now
+            due_dt = compute_local_due_at(db, family_id, published_at=pub_dt, submission_mode=smode, content=content)
             batch_msgs.append(
                 DingTalkMessageIn(
                     message_id=f"ag_{uuid.uuid4().hex[:10]}_{idx}",
@@ -372,7 +417,7 @@ def run_dingtalk_agent_turn(
                     content=content,
                     page_ref=pref,
                     submission_mode=smode,
-                    due_at=pub_dt + timedelta(hours=16),
+                    due_at=due_dt,
                 )
             )
             # Track in-batch dedup as well
@@ -390,7 +435,16 @@ def run_dingtalk_agent_turn(
             if not content:
                 continue
             subj = str(act.get("subject") or "家校通知").strip()[:16]
-            if conversation_id == "dingtalk_agent" and _is_duplicate_assignment(existing_asgs, subj, content):
+            pub_dt = message_published_at or now
+            if find_same_day_duplicate(
+                db,
+                family_id=family_id,
+                student_id=student.id,
+                subject=subj,
+                content=content,
+                published_at=pub_dt,
+                candidates=existing_asgs,
+            ) is not None:
                 executed.append(f"已存在相同待办，自动去重跳过：{content[:26]}")
                 continue
             asg = Assignment(
@@ -406,8 +460,8 @@ def run_dingtalk_agent_turn(
                 submission_mode="unknown",
                 needs_parent_confirm=True,
                 unclear_reason="需家长确认或签字的家校通知",
-                published_at=message_published_at or now,
-                expires_at=(message_published_at or now) + timedelta(days=7),
+                published_at=pub_dt,
+                expires_at=pub_dt + timedelta(days=7),
             )
             db.add(asg)
             db.flush()
@@ -420,7 +474,7 @@ def run_dingtalk_agent_turn(
             subj = str(act.get("subject") or "综合").strip()[:16]
             teacher = str(act.get("teacher_name") or "任课老师").strip()[:24]
             title = str(act.get("title") or f"{subj}课堂表扬").strip()[:60]
-            if conversation_id == "dingtalk_agent" and _is_duplicate_praise(praise_rows, title, content):
+            if _is_duplicate_praise(praise_rows, title, content):
                 executed.append(f"已存在相同表扬记录，自动去重跳过：{title}")
                 continue
             rec = GrowthRecord(

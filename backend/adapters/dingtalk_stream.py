@@ -21,11 +21,12 @@ import dingtalk_stream
 from dingtalk_stream import AckMessage, ChatbotHandler, ChatbotMessage, Credential, DingTalkStreamClient
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from backend.agent.dingtalk_agent import run_dingtalk_agent_turn
 from backend.api.main import handle_guardian_dingtalk_message, import_dingtalk_image
 from backend.db import SessionLocal
-from backend.models import DingTalkClassGroup, Family, Student
+from backend.models import DingTalkClassGroup, DingTalkImport, Family, Student
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [YAMI_DINGTALK] %(levelname)s %(message)s")
 logger = logging.getLogger("yami.dingtalk_stream")
@@ -193,6 +194,7 @@ class YamiDingTalkBotHandler(ChatbotHandler):
                         DingTalkClassGroup.conversation_id == conv_id,
                     )))
                     matched = False
+                    stream_msg_id = str(raw_data.get("msgId") or "").strip()
                     for group in groups:
                         subject = next((group.teachers[uid] for uid in sorted(sender_ids) if uid in group.teachers), None)
                         if not subject:
@@ -200,6 +202,16 @@ class YamiDingTalkBotHandler(ChatbotHandler):
                         student = db.get(Student, group.student_id)
                         if student is None or student.family_id != self.family_id:
                             continue
+                        if stream_msg_id:
+                            already = db.scalar(
+                                select(DingTalkImport.message_id).where(
+                                    DingTalkImport.family_id == self.family_id,
+                                    DingTalkImport.conversation_id == conv_id,
+                                    DingTalkImport.message_id == stream_msg_id,
+                                )
+                            )
+                            if already is not None:
+                                continue
                         matched = True
                         img_bytes, mime = self._download_dingtalk_image(download_codes[0], robot_code) if download_codes else (None, "image/jpeg")
                         result = run_dingtalk_agent_turn(
@@ -209,6 +221,22 @@ class YamiDingTalkBotHandler(ChatbotHandler):
                         )
                         if result is None:
                             logger.warning("DingTalk class import could not parse the message")
+                        elif stream_msg_id:
+                            try:
+                                with db.begin_nested():
+                                    db.add(
+                                        DingTalkImport(
+                                            family_id=self.family_id,
+                                            student_id=student.id,
+                                            conversation_id=conv_id,
+                                            message_id=stream_msg_id,
+                                            pending_message=None,
+                                        )
+                                    )
+                                    db.flush()
+                                db.commit()
+                            except IntegrityError:
+                                db.rollback()
                     # Class imports are silent to avoid publishing student records into the class group.
                     return AckMessage.STATUS_OK, "imported" if matched else "ignored"
                 else:
