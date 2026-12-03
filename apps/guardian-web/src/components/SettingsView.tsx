@@ -38,7 +38,7 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { apiFetch, getStudentId, type RoutineItem, type Student } from "@/lib/api";
+import { apiFetch, getStudentId, type CustomTaskItem, type RoutineItem, type Student } from "@/lib/api";
 
 interface SettingsViewProps {
   student: Student | null;
@@ -186,6 +186,10 @@ export function SettingsView({
   const [rDingtalk, setRDingtalk] = useState(true);
   const [rMosaico, setRMosaico] = useState(true);
 
+  const [customTasks, setCustomTasks] = useState<CustomTaskItem[]>([]);
+  const [ctTitle, setCtTitle] = useState("");
+  const [ctCadence, setCtCadence] = useState<"once" | "daily" | "weekdays">("once");
+
   // Sub-tab 3: Devices & DingTalk (Full Parity!)
   const [pairCode, setPairCode] = useState("");
   const [claiming, setClaiming] = useState(false);
@@ -263,6 +267,10 @@ export function SettingsView({
 
     apiFetch<RoutineItem[]>("/v1/guardian/routines")
       .then((rows) => setRoutines(Array.isArray(rows) ? rows : []))
+      .catch(() => {});
+
+    apiFetch<CustomTaskItem[]>(`/v1/guardian/students/${studentId}/custom-tasks`)
+      .then((rows) => setCustomTasks(Array.isArray(rows) ? rows : []))
       .catch(() => {});
 
     loadWebhookConfig();
@@ -375,6 +383,60 @@ export function SettingsView({
       await apiFetch(`/v1/guardian/routines/${id}`, { method: "DELETE" });
       setRoutines((prev) => prev.filter((x) => x.id !== id));
       onToast("已删除定时提醒");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "删除失败", "err");
+    }
+  }
+
+  async function addCustomTask(e: React.FormEvent) {
+    e.preventDefault();
+    if (!studentId || !ctTitle.trim()) return;
+    try {
+      const created = await apiFetch<CustomTaskItem>(
+        `/v1/guardian/students/${studentId}/custom-tasks`,
+        {
+          method: "POST",
+          body: JSON.stringify({ title: ctTitle.trim(), cadence: ctCadence }),
+        }
+      );
+      setCustomTasks((prev) => [created, ...prev]);
+      setCtTitle("");
+      onToast(
+        ctCadence === "once"
+          ? "已添加单次任务（将显示在今日页）"
+          : ctCadence === "daily"
+          ? "已添加每日周期任务"
+          : "已添加工作日周期任务"
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "添加失败", "err");
+    }
+  }
+
+  async function toggleCustomTaskStatus(ct: CustomTaskItem, active: boolean) {
+    if (!studentId) return;
+    try {
+      const updated = await apiFetch<CustomTaskItem>(
+        `/v1/guardian/students/${studentId}/custom-tasks/${ct.id}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ status: active ? "active" : "paused" }),
+        }
+      );
+      setCustomTasks((prev) => prev.map((x) => (x.id === ct.id ? updated : x)));
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "更新失败", "err");
+    }
+  }
+
+  async function deleteCustomTask(id: string) {
+    if (!studentId) return;
+    try {
+      await apiFetch(`/v1/guardian/students/${studentId}/custom-tasks/${id}`, {
+        method: "DELETE",
+      });
+      setCustomTasks((prev) => prev.filter((x) => x.id !== id));
+      onToast("已删除自定义任务");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "删除失败", "err");
     }
@@ -650,8 +712,102 @@ export function SettingsView({
           </Card>
         </TabsContent>
 
-        {/* Sub-tab 2: Timetable & Routines */}
+        {/* Sub-tab 2: Timetable, Custom Tasks & Routines */}
         <TabsContent value="schedule" className="flex flex-col gap-4">
+          <Card>
+            <CardHeader>
+              <CardTitle>自定义任务（单次 / 周期）</CardTitle>
+              <CardDescription>
+                在此统一配置临时单次加练或每天/工作日周期习惯，将自动出现在「今日」页供孩子打卡
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-4">
+              <form onSubmit={addCustomTask} className="flex flex-wrap items-end gap-2.5">
+                <div className="flex flex-col gap-1.5 flex-1 min-w-[180px]">
+                  <Label htmlFor="ct-title">任务内容</Label>
+                  <Input
+                    id="ct-title"
+                    value={ctTitle}
+                    onChange={(e) => setCtTitle(e.target.value)}
+                    placeholder="例如：课外阅读 20 分钟 / 口算 1 页"
+                    required
+                  />
+                </div>
+                <div className="flex flex-col gap-1.5 w-36">
+                  <Label>执行频率</Label>
+                  <Select
+                    value={ctCadence}
+                    onValueChange={(v) => setCtCadence(v as "once" | "daily" | "weekdays")}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        <SelectItem value="once">仅今天（单次）</SelectItem>
+                        <SelectItem value="daily">每天（周期）</SelectItem>
+                        <SelectItem value="weekdays">工作日（周期）</SelectItem>
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <Button type="submit" size="sm">
+                  <Plus className="size-3.5" />
+                  添加任务
+                </Button>
+              </form>
+
+              <Separator />
+
+              <div className="flex flex-col gap-2">
+                {customTasks.length === 0 ? (
+                  <p className="text-xs text-muted-foreground py-3">暂未配置自定义任务</p>
+                ) : (
+                  customTasks.map((ct) => {
+                    const label =
+                      ct.cadence === "once"
+                        ? "单次"
+                        : ct.cadence === "weekdays"
+                        ? "工作日"
+                        : "每天";
+                    return (
+                      <div
+                        key={ct.id}
+                        className="flex items-center justify-between gap-3 rounded-lg border border-border px-3.5 py-2.5"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <Badge variant={ct.cadence === "once" ? "outline" : "accent"}>
+                            {label}
+                          </Badge>
+                          <span className="text-sm font-medium truncate">{ct.title}</span>
+                          {ct.cadence !== "once" && ct.streak_days > 0 && (
+                            <span className="text-xs text-muted-foreground shrink-0">
+                              连续 {ct.streak_days} 天
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <Switch
+                            checked={ct.status === "active"}
+                            onCheckedChange={(v) => toggleCustomTaskStatus(ct, v)}
+                          />
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="size-8 text-muted-foreground hover:text-destructive"
+                            onClick={() => deleteCustomTask(ct.id)}
+                          >
+                            <Trash2 className="size-4" />
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </CardContent>
+          </Card>
+
           <Card>
             <CardHeader>
               <CardTitle>每周课表</CardTitle>
