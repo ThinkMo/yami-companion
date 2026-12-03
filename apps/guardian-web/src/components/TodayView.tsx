@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  ArrowRight,
   BookOpen,
   Calendar as CalendarIcon,
   Check,
@@ -7,6 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Coins,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -702,29 +704,85 @@ export function TodayView({
         </Card>
 
         {pet && (
-          <Card>
-            <CardHeader className="pb-2">
-              <CardTitle className="text-sm">Mosaico 桌宠状态</CardTitle>
-              <CardDescription>{pet.habitat_name || "温暖小窝"}</CardDescription>
-            </CardHeader>
-            <CardContent className="flex flex-col gap-2 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-muted-foreground">当前宠物</span>
-                <span className="font-medium">
-                  {pet.pet_name || "暖暖"} ({pet.breed_cn || pet.breed_name || "桌宠"})
-                </span>
+          <Card
+            onClick={() => {
+              window.location.hash = "#/settings/pet";
+            }}
+            className="overflow-hidden cursor-pointer transition-colors hover:border-primary/50"
+          >
+            <div className="p-4 flex flex-col gap-3.5">
+              <div className="flex items-center gap-3">
+                <div
+                  className="relative size-14 shrink-0 rounded-xl border border-border bg-cover bg-center overflow-hidden"
+                  style={{
+                    backgroundImage: `url(${
+                      pet.is_runaway
+                        ? "/guardian/assets/anime/scene_runaway_empty_nest.png"
+                        : pet.stage_url || "/guardian/assets/pets/stage_lv1.png"
+                    })`,
+                  }}
+                >
+                  {!pet.is_runaway && pet.atlas_url && (
+                    <div
+                      className="absolute inset-0"
+                      style={{
+                        backgroundImage: `url(${pet.atlas_url})`,
+                        backgroundSize: "400% 400%",
+                        backgroundPosition: "0% 0%",
+                        imageRendering: "pixelated",
+                      }}
+                    />
+                  )}
+                </div>
+                <div className="flex flex-col gap-0.5 min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-sm font-semibold truncate">
+                      {pet.pet_name || "暖暖"}
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-200 px-2 py-0.5 text-xs font-semibold text-amber-800 tabular-nums shrink-0">
+                      <Coins className="size-3 text-amber-600" />
+                      {pet.coins ?? 0}
+                    </span>
+                  </div>
+                  <span className="text-xs text-muted-foreground truncate">
+                    {pet.breed_cn || pet.breed_name || "桌宠"} · Lv.{pet.habitat_lv ?? 1}{" "}
+                    {pet.habitat_name || "温馨小窝"}
+                  </span>
+                </div>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="text-muted-foreground">宠粮币</span>
-                <Badge variant="accent">{pet.coins ?? 0} 枚</Badge>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-muted-foreground">饱食</span>
+                    <span className="font-medium tabular-nums">{pet.hunger ?? 0}%</span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-secondary overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-emerald-500 transition-all"
+                      style={{ width: `${Math.max(0, Math.min(100, pet.hunger ?? 0))}%` }}
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-muted-foreground">开心</span>
+                    <span className="font-medium tabular-nums">{pet.happiness ?? 0}%</span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-secondary overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-primary transition-all"
+                      style={{ width: `${Math.max(0, Math.min(100, pet.happiness ?? 0))}%` }}
+                    />
+                  </div>
+                </div>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="text-muted-foreground">饱食 / 开心</span>
-                <span className="tabular-nums font-medium">
-                  {pet.hunger ?? 0}% / {pet.happiness ?? 0}%
-                </span>
+
+              <div className="pt-2.5 border-t border-border flex items-center justify-between text-xs font-medium text-primary">
+                <span>进入宠物小屋（喂食 / 换宠）</span>
+                <ArrowRight className="size-3.5" />
               </div>
-            </CardContent>
+            </div>
           </Card>
         )}
       </aside>

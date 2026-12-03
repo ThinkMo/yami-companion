@@ -159,6 +159,8 @@ export interface PetSummary {
   breed_cn?: string;
   breed_name?: string;
   pet_name?: string;
+  atlas_url?: string;
+  stage_url?: string;
   coins?: number;
   hunger?: number;
   happiness?: number;
