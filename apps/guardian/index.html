@@ -1301,6 +1301,16 @@
     [hidden] { display: none !important; }
     /* Production UI/UX Polish: zero raw browser fieldset chrome, crisp unit & status pills */
     fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+    select.md-input {
+      appearance: none;
+      -webkit-appearance: none;
+      padding-right: 36px;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2364748B' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 12px center;
+      background-size: 16px 16px;
+      cursor: pointer;
+    }
     .md-card {
       border-color: #E4EAF2;
       transition: box-shadow 160ms ease, border-color 160ms ease, transform 160ms ease;
@@ -2624,6 +2634,7 @@
         panel.classList.toggle('active', isActive);
         panel.hidden = !isActive;
       });
+      if (contextRail) contextRail.hidden = (tab !== 'today');
       if (tab === 'today') loadToday();
       if (tab === 'growth') { loadGrowthAnalytics(); runAction(loadGrowth()); runAction(loadMemories()); loadConversations(); }
       if (tab === 'skills') { loadStudentSkills(); }
@@ -3064,7 +3075,8 @@
       if (!box) return;
       try {
         const d = await api(`/v1/guardian/students/${currentStudent}/skills`);
-        document.getElementById('dict-create').disabled = !d.skills?.find(s => s.name === 'voice-dictation')?.enabled;
+        const dictCreateBtn = document.getElementById('dict-create');
+        if (dictCreateBtn) dictCreateBtn.disabled = !d.skills?.find(s => s.name === 'voice-dictation')?.enabled;
         box.innerHTML = (d.skills || []).map(s => `
           <article class="md-card ${s.enabled ? '' : 'md-card-tonal'}">
             <div class="asg-header">
@@ -3155,7 +3167,8 @@
         if (version !== contextVersion) return;
       }
       currentStudent = stuId;
-      mainPanel.hidden = contextRail.hidden = false;
+      mainPanel.hidden = false;
+      contextRail.hidden = (currentTab !== 'today');
       document.getElementById('session-gate').hidden = true;
       renderRoster();
       runAction(renderStudentProfileForm());
