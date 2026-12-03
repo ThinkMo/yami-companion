@@ -207,8 +207,21 @@ export function TodayView({
   const todos = today?.needs_action || [];
   const reviews = today?.stages?.review || [];
   const previews = today?.stages?.preview || [];
+  const classPerformances = today?.class_performances || [];
   const timetableSubjects = today?.timetable?.subjects || [];
   const timetableLabel = today?.timetable?.weekday_label || today?.timetable?.weekday_cn || "今日";
+
+  async function verifyClassPerformance(gid: string) {
+    try {
+      await apiFetch(`/v1/guardian/students/${studentId}/growth/${gid}/verify`, {
+        method: "POST",
+      });
+      onToast("已确认教师表扬");
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "操作失败", "err");
+    }
+  }
 
   return (
     <div className="flex flex-col lg:flex-row gap-6 items-start">
@@ -374,6 +387,36 @@ export function TodayView({
                   <Button variant="outline" size="sm" onClick={() => toggleAssignment(t)}>
                     {t.completed ? "已处理" : "标记已办"}
                   </Button>
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+        )}
+
+        {/* Teacher Feedback / Class Performances */}
+        {classPerformances.length > 0 && (
+          <Card>
+            <CardHeader>
+              <CardTitle>今日教师反馈</CardTitle>
+              <CardDescription>来自钉钉班级群的课堂表扬与反馈</CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-2.5">
+              {classPerformances.map((cp) => (
+                <div
+                  key={cp.id}
+                  className="flex items-center justify-between gap-3 rounded-lg border border-border p-3"
+                >
+                  <div className="flex flex-col gap-0.5 min-w-0">
+                    <span className="text-sm font-medium">{cp.title || "课堂反馈"}</span>
+                    <p className="text-xs text-muted-foreground">{cp.content}</p>
+                  </div>
+                  {cp.verified ? (
+                    <Badge variant="success">已确认</Badge>
+                  ) : (
+                    <Button variant="outline" size="sm" onClick={() => verifyClassPerformance(cp.id)}>
+                      确认表扬
+                    </Button>
+                  )}
                 </div>
               ))}
             </CardContent>

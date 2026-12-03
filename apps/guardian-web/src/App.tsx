@@ -34,6 +34,7 @@ import {
 import {
   ApiError,
   apiFetch,
+  getStudentId,
   setStoredAuth,
   type CustomTaskItem,
   type GrowthAnalytics,
@@ -92,8 +93,8 @@ export function App() {
     const list = await apiFetch<Student[]>("/v1/guardian/students");
     setStudents(list);
     setStudentId((prev) => {
-      if (prev && list.some((s) => s.id === prev)) return prev;
-      return list[0]?.id || "";
+      if (prev && list.some((s) => getStudentId(s) === prev)) return prev;
+      return getStudentId(list[0]);
     });
     return list;
   }, []);
@@ -114,7 +115,7 @@ export function App() {
           try {
             const list = await apiFetch<Student[]>("/v1/guardian/students");
             setStudents(list);
-            setStudentId(list[0]?.id || "");
+            setStudentId(getStudentId(list[0]));
             setNeedsAuth(false);
             setBooting(false);
             return;
@@ -232,7 +233,8 @@ export function App() {
     return <AuthScreen onSuccess={bootstrap} />;
   }
 
-  const currentStudent = students.find((s) => s.id === studentId) || null;
+  const currentStudent = students.find((s) => getStudentId(s) === studentId) || null;
+  const activeStudentId = getStudentId(currentStudent);
 
   return (
     <div className="min-h-screen flex flex-col bg-background text-foreground">
@@ -259,11 +261,14 @@ export function App() {
               </SelectTrigger>
               <SelectContent>
                 <SelectGroup>
-                  {students.map((s) => (
-                    <SelectItem key={s.id} value={s.id}>
-                      {s.name} · {s.grade}年级
-                    </SelectItem>
-                  ))}
+                  {students.map((s) => {
+                    const sid = getStudentId(s);
+                    return (
+                      <SelectItem key={sid} value={sid}>
+                        {s.name} · {s.grade}年级
+                      </SelectItem>
+                    );
+                  })}
                 </SelectGroup>
               </SelectContent>
             </Select>
@@ -318,7 +323,7 @@ export function App() {
             </div>
           ) : tab === "today" ? (
             <TodayView
-              studentId={currentStudent.id}
+              studentId={activeStudentId}
               today={today}
               customTasks={customTasks}
               pet={pet}
@@ -331,7 +336,7 @@ export function App() {
             />
           ) : tab === "growth" ? (
             <GrowthView
-              studentId={currentStudent.id}
+              studentId={activeStudentId}
               studentName={currentStudent.name}
               analytics={analytics}
               loading={loading}
@@ -340,7 +345,7 @@ export function App() {
             />
           ) : tab === "skills" ? (
             <SkillsView
-              studentId={currentStudent.id}
+              studentId={activeStudentId}
               studentName={currentStudent.name}
               skills={skills}
               loading={loading}

@@ -4,10 +4,15 @@ import {
   Cloud,
   Cpu,
   Download,
+  Eye,
+  EyeOff,
+  Heart,
+  Home,
   Plus,
   RefreshCw,
   Save,
   Send,
+  Sparkles,
   Trash2,
   Upload,
   UserPlus,
@@ -35,7 +40,7 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { apiFetch, type RoutineItem, type Student } from "@/lib/api";
+import { apiFetch, getStudentId, type PetSummary, type RoutineItem, type Student } from "@/lib/api";
 
 interface SettingsViewProps {
   student: Student | null;
@@ -52,29 +57,62 @@ const WEEKDAYS = [
   { key: "5", label: "周五" },
 ];
 
+const PET_BREEDS = [
+  "星云小龙",
+  "棉花糖云",
+  "麻薯灵狐",
+  "泡芙水豚",
+  "宇航企鹅",
+  "呆萌恐龙",
+  "雷电机甲",
+  "极光星龙",
+  "樱花灵狐",
+];
+
 interface CatalogSubject {
   key: string;
   label: string;
   versions: string[];
 }
 
+interface ClassGroupRow {
+  student_id: string;
+  conversation_id: string;
+  teachers: Record<string, string>;
+  student_rules: Record<string, string[]>;
+}
+
+interface SyncSourceStatus {
+  student_id?: string;
+  conversation_id?: string;
+  status?: string;
+  last_received_at?: string | null;
+  last_success_at?: string | null;
+}
+
 interface WebhookConfig {
   dingtalk_webhook_url?: string;
-  quiet_hours_start?: string;
-  quiet_hours_end?: string;
-  dws_sources?: Array<{
-    student_id?: string;
-    student_name?: string;
-    conversation_id?: string;
-    last_status?: string;
-    last_received_at?: string;
-    last_success_at?: string;
-  }>;
+  dingtalk_app_id?: string;
+  dingtalk_app_secret_configured?: boolean;
+  dingtalk_class_group_id?: string;
+  class_groups?: ClassGroupRow[];
+  sync_sources?: SyncSourceStatus[];
+  quiet_start?: string;
+  quiet_end?: string;
   recent_alerts?: Array<{
+    id?: string;
     status?: string;
     summary?: string;
     created_at?: string;
   }>;
+}
+
+interface BoundDevice {
+  id: string;
+  hardware_uid?: string;
+  has_camera?: boolean;
+  firmware_version?: string;
+  active_student_id?: string | null;
 }
 
 interface CapabilitiesInfo {
@@ -85,11 +123,35 @@ interface CapabilitiesInfo {
   migration_supported?: boolean;
 }
 
+function teachersToText(teachers: Record<string, string>): string {
+  return Object.entries(teachers || {})
+    .map(([k, v]) => `${k}=${v}`)
+    .join(", ");
+}
+
+function textToTeachers(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of raw.split(/[,，;\n]/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq > 0) {
+      const k = trimmed.slice(0, eq).trim();
+      const v = trimmed.slice(eq + 1).trim();
+      if (k && v) out[k] = v;
+    }
+  }
+  return out;
+}
+
 export function SettingsView({
   student,
+  students,
   onRefreshStudents,
   onToast,
 }: SettingsViewProps) {
+  const studentId = getStudentId(student);
+
   // Sub-tab 1: Profile
   const [name, setName] = useState(student?.name || "");
   const [grade, setGrade] = useState(String(student?.grade || 4));
@@ -120,14 +182,29 @@ export function SettingsView({
   const [rDingtalk, setRDingtalk] = useState(true);
   const [rMosaico, setRMosaico] = useState(true);
 
-  // Sub-tab 3: Devices & DingTalk
+  // Sub-tab 3: Devices & DingTalk (Full Parity!)
   const [pairCode, setPairCode] = useState("");
   const [claiming, setClaiming] = useState(false);
+  const [devices, setDevices] = useState<BoundDevice[]>([]);
+
+  const [dtAppId, setDtAppId] = useState("");
+  const [dtAppSecret, setDtAppSecret] = useState("");
+  const [showDtSecret, setShowDtSecret] = useState(false);
+  const [dtSecretConfigured, setDtSecretConfigured] = useState(false);
+  const [classGroups, setClassGroups] = useState<ClassGroupRow[]>([]);
+  const [quietStart, setQuietStart] = useState("21:00");
+  const [quietEnd, setQuietEnd] = useState("07:30");
   const [webhookUrl, setWebhookUrl] = useState("");
   const [webhookMeta, setWebhookMeta] = useState<WebhookConfig | null>(null);
   const [syncingDws, setSyncingDws] = useState(false);
+  const [savingDt, setSavingDt] = useState(false);
 
-  // Sub-tab 4: Backend & Migration
+  // Sub-tab 4: Pet House
+  const [pet, setPet] = useState<PetSummary | null>(null);
+  const [petNameInput, setPetNameInput] = useState("");
+  const [petBreedInput, setPetBreedInput] = useState("星云小龙");
+
+  // Sub-tab 5: Backend & Migration
   const [caps, setCaps] = useState<CapabilitiesInfo | null>(null);
   const [importing, setImporting] = useState(false);
 
@@ -146,10 +223,46 @@ export function SettingsView({
       .catch(() => {});
   }, [grade]);
 
+  async function loadWebhookConfig() {
+    try {
+      const w = await apiFetch<WebhookConfig>("/v1/guardian/family/webhook");
+      setWebhookMeta(w);
+      setWebhookUrl(w.dingtalk_webhook_url || "");
+      setDtAppId(w.dingtalk_app_id || "");
+      setDtSecretConfigured(Boolean(w.dingtalk_app_secret_configured));
+      setClassGroups(Array.isArray(w.class_groups) ? w.class_groups : []);
+      setQuietStart(w.quiet_start || "21:00");
+      setQuietEnd(w.quiet_end || "07:30");
+    } catch {
+      // ignore
+    }
+  }
+
+  async function loadPet() {
+    if (!studentId) return;
+    try {
+      const p = await apiFetch<PetSummary>(`/v1/guardian/students/${studentId}/pet`);
+      setPet(p);
+      if (p?.pet_name) setPetNameInput(p.pet_name);
+      if (p?.breed_name) setPetBreedInput(p.breed_name);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function loadDevices() {
+    try {
+      const me = await apiFetch<{ devices?: BoundDevice[] }>("/v1/auth/me");
+      setDevices(Array.isArray(me?.devices) ? me.devices : []);
+    } catch {
+      setDevices([]);
+    }
+  }
+
   useEffect(() => {
-    if (!student) return;
+    if (!studentId) return;
     apiFetch<{ schedule?: Record<string, string[]> }>(
-      `/v1/guardian/students/${student.id}/timetable`
+      `/v1/guardian/students/${studentId}/timetable`
     )
       .then((res) => {
         const sc = res.schedule || {};
@@ -165,24 +278,21 @@ export function SettingsView({
       .then((rows) => setRoutines(Array.isArray(rows) ? rows : []))
       .catch(() => {});
 
-    apiFetch<WebhookConfig>("/v1/guardian/family/webhook")
-      .then((w) => {
-        setWebhookMeta(w);
-        setWebhookUrl(w.dingtalk_webhook_url || "");
-      })
-      .catch(() => {});
+    loadWebhookConfig();
+    loadDevices();
+    loadPet();
 
     apiFetch<CapabilitiesInfo>("/v1/capabilities")
       .then((c) => setCaps(c))
       .catch(() => {});
-  }, [student]);
+  }, [studentId]);
 
   async function saveProfile(e: React.FormEvent) {
     e.preventDefault();
-    if (!student) return;
+    if (!studentId) return;
     setSavingProfile(true);
     try {
-      await apiFetch(`/v1/guardian/students/${student.id}/settings`, {
+      await apiFetch(`/v1/guardian/students/${studentId}/settings`, {
         method: "PATCH",
         body: JSON.stringify({
           name: name.trim(),
@@ -220,7 +330,7 @@ export function SettingsView({
 
   async function saveTimetable(e: React.FormEvent) {
     e.preventDefault();
-    if (!student) return;
+    if (!studentId) return;
     const schedule: Record<string, string[]> = {};
     for (const w of WEEKDAYS) {
       schedule[w.key] = (timetable[w.key] || "")
@@ -229,7 +339,7 @@ export function SettingsView({
         .filter(Boolean);
     }
     try {
-      await apiFetch(`/v1/guardian/students/${student.id}/timetable`, {
+      await apiFetch(`/v1/guardian/students/${studentId}/timetable`, {
         method: "PUT",
         body: JSON.stringify({ schedule }),
       });
@@ -251,7 +361,7 @@ export function SettingsView({
           days_of_week: [1, 2, 3, 4, 5],
           notify_dingtalk: rDingtalk,
           notify_mosaico: rMosaico,
-          student_id: student?.id || null,
+          student_id: studentId || null,
         }),
       });
       setRoutines((prev) => [created, ...prev]);
@@ -295,6 +405,7 @@ export function SettingsView({
       });
       setPairCode("");
       onToast("Mosaico 设备绑定成功");
+      await loadDevices();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "绑定失败", "err");
     } finally {
@@ -302,17 +413,61 @@ export function SettingsView({
     }
   }
 
+  async function revokeDevice(id: string) {
+    if (!window.confirm("确定解绑该 Mosaico 设备？")) return;
+    try {
+      await apiFetch(`/v1/auth/devices/${id}`, { method: "DELETE" });
+      onToast("已解绑设备");
+      await loadDevices();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "解绑失败", "err");
+    }
+  }
+
+  function addClassGroupRow() {
+    setClassGroups((prev) => [
+      ...prev,
+      {
+        student_id: studentId || getStudentId(students[0]),
+        conversation_id: "",
+        teachers: {},
+        student_rules: {},
+      },
+    ]);
+  }
+
   async function saveWebhook(e: React.FormEvent) {
     e.preventDefault();
+    setSavingDt(true);
     try {
-      const updated = await apiFetch<WebhookConfig>("/v1/guardian/family/webhook", {
+      const payload: Record<string, unknown> = {
+        dingtalk_webhook_url: webhookUrl.trim(),
+        dingtalk_app_id: dtAppId.trim(),
+        quiet_start: quietStart,
+        quiet_end: quietEnd,
+        class_groups: classGroups
+          .filter((g) => g.conversation_id.trim())
+          .map((g) => ({
+            student_id: g.student_id,
+            conversation_id: g.conversation_id.trim(),
+            teachers: g.teachers || {},
+            student_rules: g.student_rules || {},
+          })),
+      };
+      if (dtAppSecret.trim()) {
+        payload.dingtalk_app_secret = dtAppSecret.trim();
+      }
+      await apiFetch<WebhookConfig>("/v1/guardian/family/webhook", {
         method: "PATCH",
-        body: JSON.stringify({ dingtalk_webhook_url: webhookUrl.trim() }),
+        body: JSON.stringify(payload),
       });
-      setWebhookMeta(updated);
-      onToast("钉钉配置已保存");
+      setDtAppSecret("");
+      await loadWebhookConfig();
+      onToast("钉钉集成与同步会话配置已保存");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "保存失败", "err");
+    } finally {
+      setSavingDt(false);
     }
   }
 
@@ -320,8 +475,7 @@ export function SettingsView({
     try {
       await apiFetch("/v1/guardian/family/webhook/test", { method: "POST" });
       onToast("已发送测试消息到家庭钉钉群");
-      const w = await apiFetch<WebhookConfig>("/v1/guardian/family/webhook");
-      setWebhookMeta(w);
+      await loadWebhookConfig();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "测试失败", "err");
     }
@@ -332,12 +486,51 @@ export function SettingsView({
     try {
       await apiFetch("/v1/guardian/family/dingtalk/dws-sync", { method: "POST" });
       onToast("钉钉同步完成");
-      const w = await apiFetch<WebhookConfig>("/v1/guardian/family/webhook");
-      setWebhookMeta(w);
+      await loadWebhookConfig();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "同步失败", "err");
     } finally {
       setSyncingDws(false);
+    }
+  }
+
+  async function handleSavePet(e: React.FormEvent) {
+    e.preventDefault();
+    if (!studentId) return;
+    try {
+      await apiFetch(`/v1/guardian/students/${studentId}/pet`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          pet_name: petNameInput.trim() || "暖暖",
+          breed: petBreedInput,
+        }),
+      });
+      onToast("宠物信息已更新并同步至 Mosaico");
+      await loadPet();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "更新失败", "err");
+    }
+  }
+
+  async function petAction(action: "feed" | "play" | "upgrade" | "recall") {
+    if (!studentId) return;
+    try {
+      await apiFetch(`/v1/guardian/students/${studentId}/pet/${action}`, {
+        method: "POST",
+        body: action === "feed" ? JSON.stringify({ food: "能量星果" }) : undefined,
+      });
+      onToast(
+        action === "feed"
+          ? "已喂食宠物"
+          : action === "play"
+          ? "已陪伴玩耍"
+          : action === "upgrade"
+          ? "宠物小屋已升级"
+          : "宠物已开心回家"
+      );
+      await loadPet();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "操作失败", "err");
     }
   }
 
@@ -375,9 +568,11 @@ export function SettingsView({
     }
   }
 
-  // Only keep the single latest alert/sync status row (per user feedback)
   const latestAlert = webhookMeta?.recent_alerts?.[0];
-  const latestSource = webhookMeta?.dws_sources?.[0];
+  const syncSources = webhookMeta?.sync_sources || [];
+
+  const studentNameById = (sid?: string) =>
+    students.find((s) => getStudentId(s) === sid)?.name || sid || "默认学生";
 
   return (
     <div className="flex flex-col gap-5">
@@ -385,7 +580,7 @@ export function SettingsView({
         <div className="flex flex-col gap-1">
           <h1 className="text-xl font-semibold tracking-tight">设置</h1>
           <p className="text-xs text-muted-foreground">
-            管理孩子档案、每周课表与定时提醒、Mosaico 与钉钉通道及家庭数据迁移
+            管理孩子档案、课表与定时提醒、Mosaico 与钉钉家校本同步、宠物小屋及家庭迁移
           </p>
         </div>
         <Button variant="outline" size="sm" onClick={() => setAddStudentOpen(true)}>
@@ -399,6 +594,7 @@ export function SettingsView({
           <TabsTrigger value="profile">孩子档案</TabsTrigger>
           <TabsTrigger value="schedule">课表与定时提醒</TabsTrigger>
           <TabsTrigger value="devices">设备与钉钉</TabsTrigger>
+          <TabsTrigger value="pet">宠物小屋</TabsTrigger>
           <TabsTrigger value="backend">后端与迁移</TabsTrigger>
         </TabsList>
 
@@ -632,7 +828,7 @@ export function SettingsView({
           </Card>
         </TabsContent>
 
-        {/* Sub-tab 3: Devices & DingTalk */}
+        {/* Sub-tab 3: Devices & DingTalk (Full Parity) */}
         <TabsContent value="devices" className="flex flex-col gap-4">
           <Card>
             <CardHeader>
@@ -642,7 +838,7 @@ export function SettingsView({
               </CardTitle>
               <CardDescription>输入 Mosaico 屏幕显示的 6 位配对码即可绑定到当前家庭</CardDescription>
             </CardHeader>
-            <CardContent>
+            <CardContent className="flex flex-col gap-4">
               <form onSubmit={claimDevice} className="flex gap-2 max-w-md">
                 <Input
                   value={pairCode}
@@ -653,16 +849,231 @@ export function SettingsView({
                   {claiming ? "绑定中..." : "立即绑定"}
                 </Button>
               </form>
+              {devices.length > 0 && (
+                <div className="flex flex-col gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">已绑定设备</span>
+                  {devices.map((d) => (
+                    <div
+                      key={d.id}
+                      className="flex items-center justify-between gap-3 rounded-lg border border-border px-3.5 py-2.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant="success">在线/已绑定</Badge>
+                        <span className="font-mono">{d.hardware_uid || d.id}</span>
+                        {d.firmware_version && (
+                          <span className="text-muted-foreground">v{d.firmware_version}</span>
+                        )}
+                      </div>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="text-muted-foreground hover:text-destructive"
+                        onClick={() => revokeDevice(d.id)}
+                      >
+                        解绑
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </CardContent>
           </Card>
 
           <Card>
-            <CardHeader>
-              <CardTitle>钉钉通道与同步状态</CardTitle>
-              <CardDescription>配置家庭私群 Webhook 与班级群同步</CardDescription>
+            <CardHeader className="flex-row items-center justify-between space-y-0">
+              <div className="flex flex-col gap-1">
+                <CardTitle>钉钉集成配置（家校本 / 班级群 / 家庭私群）</CardTitle>
+                <CardDescription>
+                  配置钉钉机器人凭证、班级群/家校本自动同步会话、静默时段与提醒 Webhook
+                </CardDescription>
+              </div>
+              <Button variant="ghost" size="sm" onClick={loadWebhookConfig}>
+                <RefreshCw className="size-3.5" />
+                刷新配置
+              </Button>
             </CardHeader>
             <CardContent className="flex flex-col gap-4">
-              <form onSubmit={saveWebhook} className="flex flex-col gap-3">
+              <form onSubmit={saveWebhook} className="flex flex-col gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="dt-appid">钉钉机器人 AppId / AppKey</Label>
+                    <Input
+                      id="dt-appid"
+                      value={dtAppId}
+                      onChange={(e) => setDtAppId(e.target.value)}
+                      placeholder="例如：dingxxxxxxxxxxxx"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="dt-secret">钉钉机器人 AppSecret</Label>
+                    <div className="relative">
+                      <Input
+                        id="dt-secret"
+                        type={showDtSecret ? "text" : "password"}
+                        value={dtAppSecret}
+                        onChange={(e) => setDtAppSecret(e.target.value)}
+                        placeholder={
+                          dtSecretConfigured
+                            ? "已配置（留空保持不变）"
+                            : "输入 AppSecret（留空保持不变）"
+                        }
+                        className="pr-10"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowDtSecret((v) => !v)}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 size-7 rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground cursor-pointer"
+                        aria-label="切换显示 AppSecret"
+                      >
+                        {showDtSecret ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <Separator />
+
+                {/* Class Groups / 家校本 / 工作通知 Sync Sources */}
+                <div className="flex flex-col gap-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-col gap-0.5">
+                      <Label>钉钉同步会话（家校本 / 工作通知 / 班群）</Label>
+                      <span className="text-xs text-muted-foreground">
+                        支持为每个孩子绑定专属班群，或绑定共享家校本群按学生关键词自动分流
+                      </span>
+                    </div>
+                    <Button type="button" variant="outline" size="sm" onClick={addClassGroupRow}>
+                      <Plus className="size-3.5" />
+                      添加同步会话
+                    </Button>
+                  </div>
+
+                  {classGroups.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-border py-5 text-center text-xs text-muted-foreground">
+                      暂未配置同步会话，点击右上角「添加同步会话」填写班级群或家校本会话 ID
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-3">
+                      {classGroups.map((grp, idx) => (
+                        <div
+                          key={idx}
+                          className="rounded-lg border border-border bg-muted/20 p-3.5 flex flex-col gap-3"
+                        >
+                          <div className="grid grid-cols-1 sm:grid-cols-[160px_1fr_auto] gap-2.5 items-end">
+                            <div className="flex flex-col gap-1">
+                              <Label>默认归属孩子</Label>
+                              <Select
+                                value={grp.student_id}
+                                onValueChange={(val) =>
+                                  setClassGroups((prev) =>
+                                    prev.map((row, i) =>
+                                      i === idx ? { ...row, student_id: val } : row
+                                    )
+                                  )
+                                }
+                              >
+                                <SelectTrigger>
+                                  <SelectValue placeholder="选择孩子" />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  <SelectGroup>
+                                    {students.map((s) => {
+                                      const sid = getStudentId(s);
+                                      return (
+                                        <SelectItem key={sid} value={sid}>
+                                          {s.name}
+                                        </SelectItem>
+                                      );
+                                    })}
+                                  </SelectGroup>
+                                </SelectContent>
+                              </Select>
+                            </div>
+                            <div className="flex flex-col gap-1">
+                              <Label>会话 ID（conversation_id）</Label>
+                              <Input
+                                value={grp.conversation_id}
+                                onChange={(e) =>
+                                  setClassGroups((prev) =>
+                                    prev.map((row, i) =>
+                                      i === idx ? { ...row, conversation_id: e.target.value } : row
+                                    )
+                                  )
+                                }
+                                placeholder="如：cidxxxxxxxxxx=="
+                                className="font-mono text-xs"
+                              />
+                            </div>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              className="text-muted-foreground hover:text-destructive"
+                              onClick={() =>
+                                setClassGroups((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              title="删除此同步会话"
+                            >
+                              <Trash2 className="size-4" />
+                            </Button>
+                          </div>
+                          <div className="flex flex-col gap-1">
+                            <Label className="text-muted-foreground font-normal">
+                              老师学科映射（可选，如：王老师=数学, 李老师=语文）
+                            </Label>
+                            <Input
+                              defaultValue={teachersToText(grp.teachers)}
+                              onBlur={(e) =>
+                                setClassGroups((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx
+                                      ? { ...row, teachers: textToTeachers(e.target.value) }
+                                      : row
+                                  )
+                                )
+                              }
+                              placeholder="留空则由 AI 自动识别学科（家校本/工作通知无需填写）"
+                            />
+                          </div>
+                          {grp.student_rules && Object.keys(grp.student_rules).length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                              <span>多孩分流规则：</span>
+                              {Object.entries(grp.student_rules).map(([sid, keywords]) => (
+                                <Badge key={sid} variant="outline">
+                                  {studentNameById(sid)}：{keywords.join(" / ")}
+                                </Badge>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <Separator />
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="q-start">静默开始（家庭时间）</Label>
+                    <Input
+                      id="q-start"
+                      type="time"
+                      value={quietStart}
+                      onChange={(e) => setQuietStart(e.target.value)}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="q-end">静默结束（家庭时间）</Label>
+                    <Input
+                      id="q-end"
+                      type="time"
+                      value={quietEnd}
+                      onChange={(e) => setQuietEnd(e.target.value)}
+                    />
+                  </div>
+                </div>
+
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor="dt-webhook">家庭私群 Webhook URL</Label>
                   <Input
@@ -672,12 +1083,19 @@ export function SettingsView({
                     placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."
                   />
                 </div>
+
                 <div className="flex flex-wrap gap-2">
-                  <Button type="submit" size="sm">
+                  <Button type="submit" size="sm" disabled={savingDt}>
                     <Save className="size-3.5" />
-                    保存配置
+                    {savingDt ? "保存中..." : "保存配置"}
                   </Button>
-                  <Button type="button" variant="outline" size="sm" onClick={syncDwsNow} disabled={syncingDws}>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={syncDwsNow}
+                    disabled={syncingDws}
+                  >
                     <RefreshCw className={syncingDws ? "size-3.5 animate-spin" : "size-3.5"} />
                     立即同步钉钉
                   </Button>
@@ -688,24 +1106,53 @@ export function SettingsView({
                 </div>
               </form>
 
-              {/* Single clean latest status row (no messy log history) */}
-              {(latestSource || latestAlert) && (
+              {/* Sync source status summary */}
+              {syncSources.length > 0 && (
+                <div className="flex flex-col gap-1.5">
+                  {syncSources.map((src, i) => (
+                    <div
+                      key={i}
+                      className="rounded-lg border border-border bg-muted/30 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={
+                            src.status === "failed"
+                              ? "size-2 rounded-full bg-destructive shrink-0"
+                              : "size-2 rounded-full bg-emerald-500 shrink-0"
+                          }
+                        />
+                        <span className="font-medium">{studentNameById(src.student_id)}</span>
+                        <span className="font-mono text-muted-foreground truncate max-w-[200px]">
+                          {src.conversation_id}
+                        </span>
+                        <Badge variant="outline">{src.status || "已配置"}</Badge>
+                      </div>
+                      <span className="text-muted-foreground">
+                        上次成功：{src.last_success_at ? src.last_success_at.slice(0, 16).replace("T", " ") : "暂无"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Only the single latest alert row */}
+              {latestAlert && (
                 <div className="rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2 min-w-0">
                     <span
                       className={
-                        latestAlert?.status === "failed"
+                        latestAlert.status === "failed"
                           ? "size-2 rounded-full bg-destructive shrink-0"
                           : "size-2 rounded-full bg-emerald-500 shrink-0"
                       }
                     />
-                    <span className="truncate">
-                      {latestAlert?.summary ||
-                        `${latestSource?.student_name || "班级群"} · ${latestSource?.last_status || "同步正常"}`}
-                    </span>
+                    <span className="truncate">{latestAlert.summary}</span>
                   </div>
                   <span className="text-muted-foreground shrink-0">
-                    {latestAlert?.created_at || latestSource?.last_success_at || "最近状态"}
+                    {latestAlert.created_at
+                      ? latestAlert.created_at.slice(0, 16).replace("T", " ")
+                      : "最近推送"}
                   </span>
                 </div>
               )}
@@ -713,7 +1160,104 @@ export function SettingsView({
           </Card>
         </TabsContent>
 
-        {/* Sub-tab 4: Backend & Migration */}
+        {/* Sub-tab 4: Pet House */}
+        <TabsContent value="pet">
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-1.5">
+                <Sparkles className="size-4 text-primary" />
+                芽米宠物小屋（{student?.name || "孩子"}）
+              </CardTitle>
+              <CardDescription>
+                孩子完成作业或番茄钟自动获得宠粮币，可更换 9 种桌宠形象并实时同步至 Mosaico
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-5">
+              {pet && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div className="rounded-lg border border-border p-3">
+                    <span className="text-xs text-muted-foreground">宠粮币</span>
+                    <div className="text-lg font-semibold tabular-nums mt-0.5">{pet.coins ?? 0}</div>
+                  </div>
+                  <div className="rounded-lg border border-border p-3">
+                    <span className="text-xs text-muted-foreground">饱食度</span>
+                    <div className="text-lg font-semibold tabular-nums mt-0.5">
+                      {pet.hunger ?? 0}%
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-border p-3">
+                    <span className="text-xs text-muted-foreground">开心度</span>
+                    <div className="text-lg font-semibold tabular-nums mt-0.5">
+                      {pet.happiness ?? 0}%
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-border p-3">
+                    <span className="text-xs text-muted-foreground">小屋等级</span>
+                    <div className="text-sm font-semibold mt-1 truncate">
+                      {pet.habitat_name || "温暖小窝"}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="outline" onClick={() => petAction("feed")}>
+                  喂食 (10币)
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => petAction("play")}>
+                  <Heart className="size-3.5" />
+                  陪它玩
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => petAction("upgrade")}>
+                  <Home className="size-3.5" />
+                  升级小屋
+                </Button>
+                {pet?.is_runaway && (
+                  <Button size="sm" onClick={() => petAction("recall")}>
+                    召回离家宠物 (100币)
+                  </Button>
+                )}
+              </div>
+
+              <Separator />
+
+              <form onSubmit={handleSavePet} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="pet-name">宠物昵称</Label>
+                  <Input
+                    id="pet-name"
+                    value={petNameInput}
+                    onChange={(e) => setPetNameInput(e.target.value)}
+                    placeholder="例如：暖暖"
+                  />
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <Label>桌宠品种（9款）</Label>
+                  <Select value={petBreedInput} onValueChange={setPetBreedInput}>
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        {PET_BREEDS.map((b) => (
+                          <SelectItem key={b} value={b}>
+                            {b}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <Button type="submit" size="sm">
+                  <Save className="size-3.5" />
+                  保存并同步桌宠
+                </Button>
+              </form>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        {/* Sub-tab 5: Backend & Migration */}
         <TabsContent value="backend" className="flex flex-col gap-4">
           <Card>
             <CardHeader>

@@ -116,13 +116,19 @@ export async function apiFetch<T = unknown>(
 }
 
 export interface Student {
-  id: string;
+  student_id: string;
+  id?: string;
   name: string;
   grade: number;
   textbook_version: string;
   subject_textbooks?: Record<string, string>;
   voiceprint_consent: boolean;
   camera_consent: boolean;
+}
+
+export function getStudentId(s: Student | null | undefined): string {
+  if (!s) return "";
+  return s.student_id || s.id || "";
 }
 
 export interface AssignmentItem {
@@ -186,6 +192,15 @@ export interface TodayResponse {
     homework?: AssignmentItem[];
     preview?: AssignmentItem[];
   };
+  class_performances?: Array<{
+    id: string;
+    category?: string;
+    title?: string;
+    content?: string;
+    evidence?: string;
+    verified?: boolean;
+    created_at?: string;
+  }>;
 }
 
 export interface SkillItem {

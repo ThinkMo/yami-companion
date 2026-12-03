@@ -1,5 +1,16 @@
-import { useMemo, useState } from "react";
-import { Award, BookMarked, FileCheck2, Heart, Plus, RefreshCw, Sparkles } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  Award,
+  BookMarked,
+  Brain,
+  FileCheck2,
+  Heart,
+  MessageSquare,
+  Plus,
+  RefreshCw,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -71,6 +82,70 @@ export function GrowthView({
   const [praiseTitle, setPraiseTitle] = useState("");
   const [praiseContent, setPraiseContent] = useState("");
   const [praiseSaving, setPraiseSaving] = useState(false);
+
+  // Memories & Conversations
+  const [memories, setMemories] = useState<
+    Array<{ id: string; summary?: string; content?: string; category?: string; created_at?: string }>
+  >([]);
+  const [convDay, setConvDay] = useState("");
+  const [conversations, setConversations] = useState<
+    Array<{
+      id: string;
+      user_text?: string;
+      assistant_text?: string;
+      skill_name?: string;
+      created_at?: string;
+    }>
+  >([]);
+
+  async function loadMemories() {
+    if (!studentId) return;
+    try {
+      const rows = await apiFetch<typeof memories>(`/v1/guardian/students/${studentId}/memories`);
+      setMemories(Array.isArray(rows) ? rows : []);
+    } catch {
+      setMemories([]);
+    }
+  }
+
+  async function loadConversations(dayFilter = convDay) {
+    if (!studentId) return;
+    try {
+      const qs = dayFilter ? `?day=${encodeURIComponent(dayFilter)}` : "";
+      const rows = await apiFetch<typeof conversations>(
+        `/v1/guardian/students/${studentId}/conversations${qs}`
+      );
+      setConversations(Array.isArray(rows) ? rows : []);
+    } catch {
+      setConversations([]);
+    }
+  }
+
+  useEffect(() => {
+    loadMemories();
+    loadConversations(convDay);
+  }, [studentId, convDay]);
+
+  async function deleteMemory(memId: string) {
+    try {
+      await apiFetch(`/v1/guardian/students/${studentId}/memories/${memId}`, { method: "DELETE" });
+      setMemories((prev) => prev.filter((m) => m.id !== memId));
+      onToast("已删除该条学习记忆");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "删除失败", "err");
+    }
+  }
+
+  async function clearConversations() {
+    if (!window.confirm("确定清空该孩子的历史语音对话记录？")) return;
+    try {
+      await apiFetch(`/v1/guardian/students/${studentId}/conversations`, { method: "DELETE" });
+      setConversations([]);
+      onToast("已清空语音对话记录");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "清空失败", "err");
+    }
+  }
 
   async function handleAddExam(e: React.FormEvent) {
     e.preventDefault();
@@ -333,6 +408,88 @@ export function GrowthView({
               <p className="text-xs text-muted-foreground py-4">
                 学习状态平稳，隔天复练通过后将在此沉淀方法卡
               </p>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Learning Memories & Voice Conversations */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-1.5">
+              <Brain className="size-4 text-primary" />
+              学习记忆
+            </CardTitle>
+            <CardDescription>芽米记住的孩子学习偏好与有效方法，可随时删除</CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-2">
+            {memories.length === 0 ? (
+              <p className="text-xs text-muted-foreground py-4">暂无学习记忆</p>
+            ) : (
+              memories.map((m) => (
+                <div
+                  key={m.id}
+                  className="flex items-start justify-between gap-2 rounded-lg border border-border p-3 text-xs"
+                >
+                  <p className="leading-relaxed">{m.summary || m.content}</p>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="size-7 shrink-0 text-muted-foreground hover:text-destructive"
+                    onClick={() => deleteMemory(m.id)}
+                  >
+                    <Trash2 className="size-3.5" />
+                  </Button>
+                </div>
+              ))
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
+            <div className="flex flex-col gap-1">
+              <CardTitle className="flex items-center gap-1.5">
+                <MessageSquare className="size-4 text-primary" />
+                语音对话记录
+              </CardTitle>
+              <CardDescription>按日期筛选孩子与 Mosaico 的伴学对话</CardDescription>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Input
+                type="date"
+                value={convDay}
+                onChange={(e) => setConvDay(e.target.value)}
+                className="h-8 w-36 text-xs"
+              />
+              {conversations.length > 0 && (
+                <Button variant="ghost" size="sm" onClick={clearConversations}>
+                  清空
+                </Button>
+              )}
+            </div>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-2 max-h-80 overflow-y-auto">
+            {conversations.length === 0 ? (
+              <p className="text-xs text-muted-foreground py-4">暂无对话记录</p>
+            ) : (
+              conversations.slice(0, 20).map((c) => (
+                <div key={c.id} className="rounded-lg border border-border p-3 flex flex-col gap-1 text-xs">
+                  <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                    <span>{c.skill_name || "伴学对话"}</span>
+                    <span>{c.created_at ? c.created_at.slice(0, 16).replace("T", " ") : ""}</span>
+                  </div>
+                  <p>
+                    <span className="font-medium text-foreground">孩子：</span>
+                    {c.user_text}
+                  </p>
+                  <p className="text-muted-foreground">
+                    <span className="font-medium text-primary">芽米：</span>
+                    {c.assistant_text}
+                  </p>
+                </div>
+              ))
             )}
           </CardContent>
         </Card>
