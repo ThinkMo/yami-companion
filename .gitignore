@@ -4,6 +4,7 @@ __pycache__/
 .env
 .dws_synced_ids.json
 .yami_run/
+.workbuddy/mcp.json
 .agent/
 .devcontainer/
 .superpowers/

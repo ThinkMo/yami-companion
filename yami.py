@@ -181,7 +181,7 @@ def cmd_workbuddy(port: int = 8000) -> None:
     mcp_cfg = {
         "mcpServers": {
             "yami-companion": {
-                "command": str(py.resolve()),
+                "command": str(py.absolute()),
                 "args": ["-m", "backend.mcp_server"],
                 "cwd": str(ROOT.resolve()),
                 "env": {
