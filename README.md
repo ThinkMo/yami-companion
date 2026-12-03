@@ -50,8 +50,9 @@ flowchart LR
 git clone https://github.com/ThinkMo/yami-companion.git && cd yami-companion && python yami.py demo
 ```
 
-> Opens Guardian Web at **http://127.0.0.1:8000/guardian** in under a minute.
-> For daily use with your own `.env` keys (without demo data): `python yami.py setup` → edit `.env` → `python yami.py start` (Press `Ctrl+C` to stop all services cleanly).
+> Opens Guardian Web at **http://127.0.0.1:8000/guardian** in under a minute (offline-ready, zero overseas CDN, mobile portrait friendly).
+> **WorkBuddy + Tencent Cloud Free Tier (Recommended)**: Open this repo in WorkBuddy and follow [skills/yami-tencent-setup/SKILL.md](./skills/yami-tencent-setup/SKILL.md) to activate 1M free Hunyuan LLM/Vision tokens + monthly free ASR/TTS, then run `python yami.py workbuddy` (auto-generates `.workbuddy/mcp.json` with 12 MCP tools covering homework, timetable, scheduled routines, unit exams, camera capture, and migration).
+> **Bidirectional Local ⇄ Cloud SaaS Migration**: `python yami.py export -o yami-family.json` and `python yami.py import yami-family.json` (or one-click in Guardian Web → Settings).
 
 ### Option B: Full Local Setup with Docker (PostgreSQL 16 + Neo4j 5, macOS/Linux)
 

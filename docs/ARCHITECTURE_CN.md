@@ -49,7 +49,12 @@ flowchart LR
 
 | 模块 | 职责与边界 |
 |---|---|
-| **FastAPI 网关**（`backend/api/`） | PBKDF2 + HS256 JWT 多租户认证、6 位配对码设备认领、家长端 REST 接口、`/v1/ws/voice` 全双工流式语音与钉钉回调。服务完全无状态，可水平扩展。 |
+| **FastAPI 网关**（`backend/api/`） | PBKDF2 + HS256 JWT + 服务端会话吊销多租户认证、6 位配对码认领、`/v1/capabilities` 双模式探测、`/v1/devices/camera/upload` 统一拍照上传、`/v1/ws/voice` 流式语音与钉钉回调。 |
+| **能力抽象层**（`backend/providers/`） | 通过 `YAMI_BACKEND_PROFILE=workbuddy \| saas` 统一抽象 `LLMProvider`（腾讯混元 / WorkBuddy OpenAI 网关 / 豆包 / DeepSeek）与 `VoiceProvider`（腾讯云 ASR/TTS + 跨平台本地免费 TTS 兜底），双模式零分叉共享全部业务层。 |
+| **统一任务接入管线**（`backend/services/task_ingestion.py`） | 收口 `dws_poller`、`dingtalk_stream`、`WorkBuddy MCP`（12 工具）与手动录入：同学习日跨渠道语义去重、老师改题 `revise_assignment` 版本递增与废旧提醒、`dws_poller` 3 次失败死信保护、家庭本地时区 `due_at` 计算。 |
+| **课表、定时提醒与学情追踪**（`timetable.py` / `routines.py` / `unit_mastery.py`） | 每周课表联动明日优先作业与书包装备提醒；固定时间任务（接送等）双通道推送钉钉 + Mosaico 语音播报；作业自动推进单元进度 + 钉钉拍单元测验卷自动记录分数、掌握度与薄弱点次日巩固。 |
+| **统一拍照基础 Tool**（`backend/services/camera_tool.py`） | `capture_device_photo` 统一支撑孩子语音拍题防剧透启发、作业留证、钉钉家长查看直接回发真实照片消息（`media/upload`）与 WorkBuddy MCP `yami_capture_device_photo`。 |
+| **双向数据迁移**（`backend/services/migration.py`） | 家庭级标准 JSON 数据包导出/导入（跨租户安全 ID 重映射、幂等防重、自动排除登录态与第三方密钥、自动写入 `MemoryOutbox` 重建 Graphiti 图谱）。 |
 | **儿童语音 Harness**（`backend/agent/harness.py`） | 管理 5 大可按学生独立启停的 Skill（作业陪伴 / 语音听写 / 英语口语 / 宠物小屋 / 日常陪伴），执行苏格拉底分级启发答疑、无感情绪晴雨表检测与安全护栏。 |
 | **钉钉多模态 Agent**（`backend/agent/dingtalk_agent.py`） | 将黑板作业照片、学校工作通知截图与家长自然语言统一送入 **Doubao Seed 2.1 多模态**（纯文本支持 **DeepSeek** 兜底），拆解为结构化动作（录作业 / 记待办 / 记老师表扬 / 发听写 / 设提醒），并执行跨来源语义去重。 |
 | **后台 Worker**（`backend/worker.py`） | 独立进程运行，负责到点提醒调度与 `MemoryOutbox` 异步写入 Neo4j/Graphiti，绝不阻塞儿童语音首声延迟。 |
