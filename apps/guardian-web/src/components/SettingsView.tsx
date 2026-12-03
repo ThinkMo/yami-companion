@@ -210,6 +210,7 @@ export function SettingsView({
   const [webhookUrl, setWebhookUrl] = useState("");
   const [webhookMeta, setWebhookMeta] = useState<WebhookConfig | null>(null);
   const [syncingDws, setSyncingDws] = useState(false);
+  const [dwsSyncBanner, setDwsSyncBanner] = useState<{ ok: boolean; text: string } | null>(null);
   const [savingDt, setSavingDt] = useState(false);
 
   // Sub-tab 5: Backend & Migration
@@ -581,12 +582,30 @@ export function SettingsView({
 
   async function syncDwsNow() {
     setSyncingDws(true);
+    setDwsSyncBanner({ ok: true, text: "正在通过钉钉拉取最新家校本/班级群消息，请稍候..." });
     try {
-      await apiFetch("/v1/guardian/family/dingtalk/dws-sync", { method: "POST" });
-      onToast("钉钉同步完成");
+      const res = await apiFetch<{
+        status?: string;
+        synced_count?: number;
+        errors?: string[];
+        message?: string;
+      }>("/v1/guardian/family/dingtalk/dws-sync", { method: "POST" });
+      const count = Number(res?.synced_count ?? 0);
+      const errs = Array.isArray(res?.errors) ? res.errors.filter(Boolean) : [];
+      const ok = res?.status !== "failed" && errs.length === 0;
+      const summary =
+        errs.length > 0
+          ? `同步异常（已入库 ${count} 条）：${errs.join("；")}`
+          : count > 0
+          ? `同步成功：新入库 ${count} 条作业/通知记录`
+          : res?.message || "同步完成：暂无新消息（已是最新）";
+      setDwsSyncBanner({ ok, text: summary });
+      onToast(summary, ok ? "ok" : "err");
       await loadWebhookConfig();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "同步失败", "err");
+      const msg = err instanceof Error ? err.message : "同步失败";
+      setDwsSyncBanner({ ok: false, text: `同步失败：${msg}` });
+      onToast(msg, "err");
     } finally {
       setSyncingDws(false);
     }
@@ -1276,7 +1295,7 @@ export function SettingsView({
                     disabled={syncingDws}
                   >
                     <RefreshCw className={syncingDws ? "size-3.5 animate-spin" : "size-3.5"} />
-                    立即同步钉钉
+                    {syncingDws ? "同步中..." : "立即同步钉钉"}
                   </Button>
                   <Button type="button" variant="outline" size="sm" onClick={testWebhook}>
                     <Send className="size-3.5" />
@@ -1284,6 +1303,18 @@ export function SettingsView({
                   </Button>
                 </div>
               </form>
+
+              {dwsSyncBanner && (
+                <div
+                  className={
+                    dwsSyncBanner.ok
+                      ? "rounded-lg border border-blue-200 bg-accent/60 px-3.5 py-2 text-xs text-accent-foreground"
+                      : "rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-destructive"
+                  }
+                >
+                  {dwsSyncBanner.text}
+                </div>
+              )}
 
               {/* Sync source status summary */}
               {syncSources.length > 0 && (
