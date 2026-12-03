@@ -86,6 +86,7 @@ export function TodayView({
   const [saving, setSaving] = useState(false);
 
   const [customTitle, setCustomTitle] = useState("");
+  const [customCadence, setCustomCadence] = useState<"once" | "daily" | "weekdays">("once");
 
   const todayStr = todayIsoLocal();
   const activeDate = selectedDate || today?.selected_date || todayStr;
@@ -192,11 +193,17 @@ export function TodayView({
         method: "POST",
         body: JSON.stringify({
           title: customTitle.trim(),
-          cadence: "daily",
+          cadence: customCadence,
         }),
       });
       setCustomTitle("");
-      onToast("已添加自主任务");
+      onToast(
+        customCadence === "once"
+          ? "已添加单次自主任务"
+          : customCadence === "daily"
+          ? "已添加每日周期任务"
+          : "已添加工作日周期任务"
+      );
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "添加失败", "err");
@@ -501,55 +508,94 @@ export function TodayView({
           <Card>
             <CardHeader>
               <CardTitle>自主加练 / 预习</CardTitle>
-              <CardDescription>给孩子添加阅读、练琴、口算等日常小任务</CardDescription>
+              <CardDescription>支持添加单次临时任务，或每天/工作日周期任务</CardDescription>
             </CardHeader>
             <CardContent className="flex flex-col gap-3">
-              <form onSubmit={handleAddCustomTask} className="flex gap-2">
+              <form onSubmit={handleAddCustomTask} className="flex flex-wrap gap-2">
                 <Input
                   value={customTitle}
                   onChange={(e) => setCustomTitle(e.target.value)}
                   placeholder="例如：课外阅读 20 分钟"
-                  className="flex-1"
+                  className="flex-1 min-w-[150px]"
                 />
+                <Select
+                  value={customCadence}
+                  onValueChange={(v) => setCustomCadence(v as "once" | "daily" | "weekdays")}
+                >
+                  <SelectTrigger className="w-[116px] text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="once">仅今天(单次)</SelectItem>
+                      <SelectItem value="daily">每天(周期)</SelectItem>
+                      <SelectItem value="weekdays">工作日(周期)</SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
                 <Button type="submit" size="sm" variant="secondary">
                   添加
                 </Button>
               </form>
               <div className="flex flex-col gap-2">
-                {customTasks.map((ct) => (
-                  <div
-                    key={ct.id}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-border px-3 py-2"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => toggleCustomTask(ct.id, ct.done_today)}
-                      className="flex items-center gap-2 text-left text-xs flex-1 cursor-pointer"
+                {customTasks.map((ct) => {
+                  const cadenceLabel =
+                    ct.cadence === "once"
+                      ? "单次"
+                      : ct.cadence === "weekdays"
+                      ? "工作日"
+                      : "每天";
+                  return (
+                    <div
+                      key={ct.id}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-border px-3 py-2"
                     >
-                      <span
-                        className={cn(
-                          "size-4 rounded border flex items-center justify-center shrink-0",
-                          ct.done_today
-                            ? "bg-primary border-primary text-primary-foreground"
-                            : "border-input"
-                        )}
+                      <button
+                        type="button"
+                        onClick={() => toggleCustomTask(ct.id, ct.done_today)}
+                        className="flex items-center gap-2 text-left text-xs flex-1 min-w-0 cursor-pointer"
                       >
-                        {ct.done_today && <Check className="size-3" />}
-                      </span>
-                      <span className={cn(ct.done_today && "line-through text-muted-foreground")}>
-                        {ct.title}
-                      </span>
-                    </button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="size-7 text-muted-foreground hover:text-destructive"
-                      onClick={() => deleteCustomTask(ct.id)}
-                    >
-                      <Trash2 className="size-3.5" />
-                    </Button>
-                  </div>
-                ))}
+                        <span
+                          className={cn(
+                            "size-4 rounded border flex items-center justify-center shrink-0",
+                            ct.done_today
+                              ? "bg-primary border-primary text-primary-foreground"
+                              : "border-input"
+                          )}
+                        >
+                          {ct.done_today && <Check className="size-3" />}
+                        </span>
+                        <span
+                          className={cn(
+                            "truncate",
+                            ct.done_today && "line-through text-muted-foreground"
+                          )}
+                        >
+                          {ct.title}
+                        </span>
+                        <Badge
+                          variant={ct.cadence === "once" ? "outline" : "accent"}
+                          className="shrink-0 text-[10px] px-1.5 py-0"
+                        >
+                          {cadenceLabel}
+                        </Badge>
+                        {ct.cadence !== "once" && ct.streak_days > 0 && (
+                          <span className="text-[11px] text-muted-foreground shrink-0">
+                            连{ct.streak_days}天
+                          </span>
+                        )}
+                      </button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="size-7 text-muted-foreground hover:text-destructive shrink-0"
+                        onClick={() => deleteCustomTask(ct.id)}
+                      >
+                        <Trash2 className="size-3.5" />
+                      </Button>
+                    </div>
+                  );
+                })}
                 {previews.map((p, idx) => (
                   <div key={p.id || idx} className="rounded-lg border border-border bg-accent/40 p-2.5">
                     <span className="text-xs font-medium text-accent-foreground">
