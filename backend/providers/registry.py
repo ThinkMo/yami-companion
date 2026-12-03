@@ -4,7 +4,7 @@ from typing import Any
 
 from backend.config import settings
 from backend.providers.base import BackendProfile, CapabilityManifest, LLMProvider, VoiceProvider
-from backend.providers.llm import OpenAICompatLLMProvider, SaaSLLMProvider
+from backend.providers.llm import OpenAICompatLLMProvider, SaaSLLMProvider, TencentHunyuanLLMProvider
 from backend.providers.voice import CloudVoiceProvider, LocalVoiceProvider
 
 
@@ -31,12 +31,18 @@ def resolve_backend_profile() -> BackendProfile:
 
 def get_llm_provider() -> LLMProvider:
     if resolve_backend_profile() == "workbuddy":
+        if settings.hunyuan_api_key.strip():
+            return TencentHunyuanLLMProvider()
         return OpenAICompatLLMProvider()
+    if settings.hunyuan_api_key.strip() and not (
+        settings.volc_plan_api_key or settings.tencent_plan_api_key or settings.ark_api_key or settings.deepseek_api_key
+    ):
+        return TencentHunyuanLLMProvider()
     return SaaSLLMProvider()
 
 
 def get_voice_provider() -> VoiceProvider:
-    if resolve_backend_profile() == "workbuddy":
+    if resolve_backend_profile() == "workbuddy" and not (settings.tencent_secret_id and settings.tencent_secret_key):
         return LocalVoiceProvider()
     return CloudVoiceProvider()
 
@@ -46,6 +52,8 @@ def get_capabilities() -> dict[str, Any]:
     llm = get_llm_provider()
     voice = get_voice_provider()
     available: list[str] = []
+    if settings.hunyuan_api_key.strip():
+        available.append("tencent_hunyuan")
     if settings.workbuddy_base_url.strip():
         available.append("workbuddy")
     if settings.volc_plan_api_key:

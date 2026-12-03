@@ -119,14 +119,75 @@ class OpenAICompatLLMProvider:
         return self.chat_completion(messages, max_tokens=max_tokens, timeout=timeout)
 
 
+class TencentHunyuanLLMProvider(OpenAICompatLLMProvider):
+    """Tencent Cloud Hunyuan OpenAI-compatible LLM & Vision provider (1M free tokens for new users)."""
+
+    def __init__(self) -> None:
+        super().__init__(name="tencent_hunyuan")
+
+    @property
+    def base_url(self) -> str:
+        return (settings.hunyuan_base_url or "https://api.hunyuan.cloud.tencent.com/v1").strip()
+
+    @property
+    def api_key(self) -> str:
+        return (settings.hunyuan_api_key or "").strip()
+
+    @property
+    def model(self) -> str:
+        return (settings.hunyuan_model or "hunyuan-turbos-latest").strip()
+
+    @property
+    def vision_model(self) -> str:
+        return (settings.hunyuan_vision_model or "hunyuan-turbos-vision").strip()
+
+    def is_configured(self) -> bool:
+        return bool(self.api_key)
+
+    def vision_analyze(
+        self,
+        image_bytes: bytes,
+        mime_type: str,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        max_tokens: int = 512,
+        timeout: int = 22,
+    ) -> tuple[str, str]:
+        if not self.is_configured():
+            raise RuntimeError("hunyuan_api_key_not_configured")
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                    {"type": "text", "text": user_prompt},
+                ],
+            },
+        ]
+        text = _post_openai_chat(
+            base_url=self.base_url,
+            api_key=self.api_key,
+            model=self.vision_model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=0.2,
+            timeout=timeout,
+        )
+        return text, f"{self.name}:{self.vision_model}"
+
+
 class SaaSLLMProvider:
-    """Multi-provider cloud LLM router for SaaS deployments (Volc/Tencent/Doubao/DeepSeek)."""
+    """Multi-provider cloud LLM router for SaaS deployments (Hunyuan/Volc/Tencent/Doubao/DeepSeek)."""
 
     name = "saas"
 
     def is_configured(self) -> bool:
         return bool(
-            settings.volc_plan_api_key
+            settings.hunyuan_api_key
+            or settings.volc_plan_api_key
             or settings.tencent_plan_api_key
             or settings.ark_api_key
             or settings.deepseek_api_key

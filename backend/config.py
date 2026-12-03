@@ -20,8 +20,14 @@ class Settings(BaseSettings):
     workbuddy_api_key: str = ""
     workbuddy_model: str = "auto"
 
-    # Agent Harness provider routing: auto | workbuddy | volc_plan | tencent_plan | doubao_seed | deepseek
+    # Agent Harness provider routing: auto | tencent_hunyuan | workbuddy | volc_plan | tencent_plan | doubao_seed | deepseek
     agent_provider: str = "auto"
+
+    # Tencent Cloud Hunyuan OpenAI-compatible API (1M free tokens for new users)
+    hunyuan_api_key: str = ""
+    hunyuan_base_url: str = "https://api.hunyuan.cloud.tencent.com/v1"
+    hunyuan_model: str = "hunyuan-turbos-latest"
+    hunyuan_vision_model: str = "hunyuan-turbos-vision"
 
     # Volcengine Ark Agent Plan / Coding Plan (OpenAI-compatible /chat/completions)
     volc_plan_api_key: str = ""

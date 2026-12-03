@@ -25,6 +25,9 @@ def test_dual_backend_profile_capabilities_and_providers(client, monkeypatch):
     monkeypatch.setattr(settings, "backend_profile", "workbuddy", raising=False)
     monkeypatch.setattr(settings, "workbuddy_base_url", "http://127.0.0.1:8787/v1", raising=False)
     monkeypatch.setattr(settings, "workbuddy_model", "workbuddy-auto", raising=False)
+    monkeypatch.setattr(settings, "hunyuan_api_key", "", raising=False)
+    monkeypatch.setattr(settings, "tencent_secret_id", "", raising=False)
+    monkeypatch.setattr(settings, "tencent_secret_key", "", raising=False)
     monkeypatch.setattr(settings, "ark_api_key", "", raising=False)
     monkeypatch.setattr(settings, "deepseek_api_key", "", raising=False)
 
@@ -234,3 +237,26 @@ def test_guardian_web_has_no_overseas_cdn_dependencies(client):
     assert "exportFamilyMigrationBundle()" in html
     assert "importFamilyMigrationBundle(event)" in html
     assert "@media (max-width: 640px)" in html
+
+
+def test_tencent_hunyuan_free_tier_workbuddy_profile(client, monkeypatch):
+    monkeypatch.setattr(settings, "backend_profile", "workbuddy", raising=False)
+    monkeypatch.setattr(settings, "hunyuan_api_key", "sk-hy-free-1m-test", raising=False)
+    monkeypatch.setattr(settings, "tencent_secret_id", "AKID_TEST", raising=False)
+    monkeypatch.setattr(settings, "tencent_secret_key", "SECRET_TEST", raising=False)
+    monkeypatch.setattr(settings, "ark_api_key", "", raising=False)
+    monkeypatch.setattr(settings, "deepseek_api_key", "", raising=False)
+
+    assert resolve_backend_profile() == "workbuddy"
+    llm = get_llm_provider()
+    assert llm.name == "tencent_hunyuan"
+    assert llm.is_configured() is True
+    assert get_voice_provider().name == "cloud"
+
+    cap = client.get("/v1/capabilities").json()
+    assert cap["profile"] == "workbuddy"
+    assert cap["llm_provider"] == "tencent_hunyuan"
+    assert cap["llm_configured"] is True
+    assert cap["cloud_asr_enabled"] is True
+    assert cap["cloud_tts_enabled"] is True
+    assert "tencent_hunyuan" in cap["available_llm_backends"]

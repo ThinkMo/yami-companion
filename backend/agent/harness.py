@@ -939,7 +939,7 @@ class YamiAgentHarness:
         family_id: str,
         student_id: str,
         utterance: str,
-        preferred_provider: Literal["auto", "workbuddy", "volc_plan", "tencent_plan", "doubao_seed", "deepseek"] = "auto",
+        preferred_provider: Literal["auto", "tencent_hunyuan", "workbuddy", "volc_plan", "tencent_plan", "doubao_seed", "deepseek"] = "auto",
     ) -> AgentTurnResult:
         # 1. Pre-hook: Child safety input filter
         safety_in = self.safety.check_input(utterance)
@@ -1156,7 +1156,7 @@ class YamiAgentHarness:
 
         # 4. Resilient Agentic Loop: 1 fast retry per provider + automatic failover (never silent!)
         effective_pref = settings.agent_provider if preferred_provider == "auto" else preferred_provider
-        all_candidates = ["workbuddy", "volc_plan", "tencent_plan", "doubao_seed", "deepseek"]
+        all_candidates = ["tencent_hunyuan", "workbuddy", "volc_plan", "tencent_plan", "doubao_seed", "deepseek"]
         if effective_pref in all_candidates:
             provider_order = [effective_pref] + [p for p in all_candidates if p != effective_pref]
         else:
@@ -1172,7 +1172,21 @@ class YamiAgentHarness:
         for prov in provider_order:
             for attempt in range(2):
                 try:
-                    if prov == "workbuddy" and settings.workbuddy_base_url.strip():
+                    if prov == "tencent_hunyuan" and settings.hunyuan_api_key.strip():
+                        reply_text, called_tools, pt, ct = self._run_openai_chat_loop(
+                            db,
+                            base_url=settings.hunyuan_base_url.strip(),
+                            api_key=settings.hunyuan_api_key.strip(),
+                            model=settings.hunyuan_model.strip() or "hunyuan-turbos-latest",
+                            envelope=envelope,
+                            family_id=family_id,
+                            student_id=student_id,
+                        )
+                        if reply_text:
+                            used_provider = "tencent_hunyuan"
+                            used_model = settings.hunyuan_model.strip() or "hunyuan-turbos-latest"
+                            break
+                    elif prov == "workbuddy" and settings.workbuddy_base_url.strip():
                         reply_text, called_tools, pt, ct = self._run_openai_chat_loop(
                             db,
                             base_url=settings.workbuddy_base_url.strip(),

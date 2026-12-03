@@ -685,7 +685,27 @@ def import_dingtalk_image(db, family_id, img_bytes, mime, student_id, sender_nam
 
 
 def _call_doubao_vision_desk_check(image_bytes: bytes, mime_type: str, student_name: str) -> tuple[bool, str]:
-    """Privacy-safe Doubao Seed Vision check: determines ONLY whether the student is studying at the desk."""
+    """Privacy-safe Vision check (Hunyuan Vision or Doubao Seed): determines ONLY study presence at desk."""
+    if not settings.ark_api_key and settings.hunyuan_api_key.strip():
+        from backend.providers.llm import TencentHunyuanLLMProvider
+
+        sys_p = (
+            "你是芽米学习陪伴摄像头助手。请仅根据画面判断学生目前是否在写字台前学习，"
+            "以 JSON 格式返回：{\"at_desk\": true或false, \"summary\": \"1句不超过30字的温和客观中文状态描述\"}。"
+            "绝不输出与学习状态无关的隐私细节。"
+        )
+        raw, _ = TencentHunyuanLLMProvider().vision_analyze(
+            image_bytes, mime_type, sys_p, f"请判断{student_name}目前是否在写字台前学习。", max_tokens=96
+        )
+        try:
+            j_start, j_end = raw.find("{"), raw.rfind("}")
+            if j_start >= 0 and j_end > j_start:
+                parsed = json.loads(raw[j_start : j_end + 1])
+                return bool(parsed.get("at_desk", False)), str(parsed.get("summary") or raw)
+        except Exception:
+            pass
+        at_desk = not any(k in raw for k in ("不在", "没有人", "离开", "空"))
+        return at_desk, raw or f"{student_name}当前在写字台前。"
     if not settings.ark_api_key:
         return True, f"已通过摄像头确认，{student_name}当前正在写字台前学习（离线模拟）。"
     b64 = base64.b64encode(image_bytes).decode("ascii")
@@ -1611,8 +1631,21 @@ async def api_voice_audio_turn(
 
 
 def _call_doubao_vision_tutor(image_bytes: bytes, mime_type: str, student_name: str, question_hint: str = "") -> str:
-    """Call Volcengine Ark Doubao Seed Vision (ep-20261111180956-ht2xg) for Socratic paper-homework help."""
-    if not image_bytes or not settings.ark_api_key or not settings.ark_seed_model:
+    """Call Tencent Hunyuan Vision or Volcengine Doubao Seed Vision for Socratic paper-homework help."""
+    if not image_bytes:
+        return ""
+    if not settings.ark_api_key and settings.hunyuan_api_key.strip():
+        from backend.providers.llm import TencentHunyuanLLMProvider
+
+        sys_p = (
+            f"你是小学三四年级孩子{student_name}的作业伙伴「芽米」。请看这张纸面作业照片："
+            "只用1-2句温和简短的中文给出第一步启发思路，绝对不要直接报最终答案或完整算式。"
+        )
+        raw, _ = TencentHunyuanLLMProvider().vision_analyze(
+            image_bytes, mime_type, sys_p, question_hint or "请帮我看看这道题第一步怎么想", max_tokens=128
+        )
+        return raw.strip()
+    if not settings.ark_api_key or not settings.ark_seed_model:
         return ""
     b64 = base64.b64encode(image_bytes).decode("ascii")
     prompt = (

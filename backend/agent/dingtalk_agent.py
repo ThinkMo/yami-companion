@@ -252,7 +252,33 @@ def run_dingtalk_agent_turn(
 
     plan: Optional[dict[str, Any]] = None
     used_provider = "none"
-    if settings.workbuddy_base_url.strip():
+    if settings.hunyuan_api_key.strip():
+        try:
+            from backend.providers.llm import TencentHunyuanLLMProvider
+
+            hy = TencentHunyuanLLMProvider()
+            user_prompt = f"[家庭当前上下文]\n{context_text}\n\n[家长/老师消息]\n{user_text}"
+            if image_bytes:
+                raw, used_provider = hy.vision_analyze(
+                    image_bytes=image_bytes,
+                    mime_type=mime_type,
+                    system_prompt=DINGTALK_AGENT_SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    max_tokens=1024,
+                )
+            else:
+                raw, used_provider = hy.chat_completion(
+                    [
+                        {"role": "system", "content": DINGTALK_AGENT_SYSTEM_PROMPT},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    max_tokens=1024,
+                )
+            plan = _extract_json_object(raw)
+        except Exception as exc:
+            logger.warning("Tencent Hunyuan DingTalk agent failed (%s), trying fallback providers", exc)
+
+    if plan is None and settings.workbuddy_base_url.strip():
         try:
             from backend.providers.llm import OpenAICompatLLMProvider
 
