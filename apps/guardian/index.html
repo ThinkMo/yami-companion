@@ -1299,6 +1299,62 @@
       margin-bottom: 12px;
     }
     [hidden] { display: none !important; }
+    /* Production UI/UX Polish: zero raw browser fieldset chrome, crisp unit & status pills */
+    fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+    .md-card {
+      border-color: #E4EAF2;
+      transition: box-shadow 160ms ease, border-color 160ms ease, transform 160ms ease;
+    }
+    .md-card:hover {
+      border-color: #D2DCEB;
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05);
+    }
+    .unit-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      background: #EEF4FF;
+      color: #1A56DB;
+      border: 1px solid #D6E4FF;
+    }
+    .weak-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 500;
+      background: #FEF3F2;
+      color: #B42318;
+      border: 1px solid #FECDCA;
+    }
+    .status-line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: #F8FAFC;
+      border: 1px solid #E6ECF2;
+      font-size: 0.8125rem;
+      color: #334155;
+      flex-wrap: wrap;
+    }
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .status-dot.ok { background: #16A34A; }
+    .status-dot.err { background: #DC2626; }
+    .status-dot.neutral { background: #94A3B8; }
     /* Mobile portrait polish (375px-430px phone screens for daily parent use & video demos) */
     @media (max-width: 640px) {
       .top-bar {
@@ -1527,43 +1583,17 @@
         </details>
       </section>
 
-      <!-- TAB 3: SKILL LIFECYCLE MANAGEMENT PANEL -->
+      <!-- TAB 3: SKILL LIFECYCLE MANAGEMENT PANEL (Pure Skill Management Only) -->
       <section id="tab-skills" class="view-panel" role="tabpanel" aria-labelledby="nav-tab-skills" hidden>
         <div class="section-head">
-          <h1 class="headline-sm">技能</h1>
-          <button type="button" class="btn btn-tonal btn-sm" onclick="runAction(Promise.all([loadStudentSkills(), loadDictations()]))">刷新</button>
+          <div>
+            <h1 class="headline-sm">技能管理</h1>
+            <p class="body-sm" style="margin-top: 2px;">按当前孩子独立启停 5 大 AI 伴学技能，实时同步至 Mosaico 桌宠。</p>
+          </div>
+          <button type="button" class="btn btn-tonal btn-sm" onclick="runAction(loadStudentSkills())">刷新</button>
         </div>
 
         <div id="skills-list" class="card-grid card-grid-2"></div>
-
-        <details class="md-disclosure">
-          <summary>语音听写快捷发起</summary>
-          <div style="display: grid; gap: 12px; padding-block-start: 10px;">
-            <form id="dict-natural-form" class="field" onsubmit="runAction(submitNaturalDictation(event))">
-              <label class="field-label" for="dict-utterance">听写指令</label>
-              <div class="input-row">
-                <textarea id="dict-utterance" class="md-input" rows="2" required placeholder="例如：听写第3单元第4课组词">听写第3单元第4课组词</textarea>
-                <button type="submit" id="dict-create" class="btn btn-filled btn-sm" disabled>创建听写</button>
-              </div>
-            </form>
-            <div class="chip-group" aria-label="快捷示例">
-              <button type="button" class="chip" onclick="fillDictationExample('听写第3单元第4课组词')">四年级语文 · 第3单元第4课组词</button>
-              <button type="button" class="chip" onclick="fillDictationExample('听写英语Unit 3单词')">四年级英语 · Unit 3 单词</button>
-            </div>
-            <div id="dict-result-card" class="md-card md-card-tonal" style="display: none;">
-              <div class="badge-row">
-                <span id="dict-result-badge" class="badge badge-primary">听写状态</span>
-                <span id="dict-result-count" class="badge badge-neutral"></span>
-              </div>
-              <h3 id="dict-result-title" class="title-md"></h3>
-              <p id="dict-result-spoken" class="body-sm" style="color: var(--md-sys-color-on-surface);"></p>
-            </div>
-          </div>
-        </details>
-        <article class="md-card">
-          <h2 class="title-md">听写进度与自查</h2>
-          <div id="dict-sessions" class="field" aria-live="polite"></div>
-        </article>
       </section>
 
       <!-- TAB 2: GROWTH (1. 成长日历 -> 2. 教师表扬看板 -> 3. 教材学情与知识点 -> 4. 习惯养成统计 -> 5. 情绪晴雨表 -> 6. 学习记忆 & 语音对话) -->
@@ -1844,9 +1874,15 @@
         </div>
 
         <!-- DingTalk Robot & Family Webhook Configuration -->
-        <div class="md-card">
-          <h2 class="title-md">钉钉集成配置</h2>
-          <form id="dt-form" style="display: grid; gap: 12px;" onsubmit="runAction(saveFamilyWebhook(event))"><fieldset id="dt-fields" class="field" disabled>
+        <div class="md-card" style="gap: 14px;">
+          <div class="asg-header">
+            <div>
+              <h2 class="title-md">钉钉集成配置</h2>
+              <p class="body-sm">配置班群自动同步、静默时段与家庭私群提醒通道。</p>
+            </div>
+            <button class="btn btn-text btn-sm" type="button" onclick="runAction(loadWebhookSettings())">刷新配置</button>
+          </div>
+          <form id="dt-form" style="display: grid; gap: 14px;" onsubmit="runAction(saveFamilyWebhook(event))"><fieldset id="dt-fields" class="field" disabled>
             <div class="card-grid card-grid-2">
               <div class="field">
                 <label class="field-label" for="set-dt-appid">钉钉机器人 AppId / AppKey</label>
@@ -1863,8 +1899,14 @@
               <button class="btn btn-tonal btn-sm" type="button" onclick="addGroupRow()">添加同步会话</button>
             </div>
             <div class="card-grid card-grid-2">
-              <label>静默开始（家庭时间）<input id="quiet-start" class="md-input" type="time" required></label>
-              <label>静默结束（家庭时间）<input id="quiet-end" class="md-input" type="time" required></label>
+              <div class="field">
+                <label class="field-label" for="quiet-start">静默开始（家庭时间）</label>
+                <input id="quiet-start" class="md-input" type="time" required />
+              </div>
+              <div class="field">
+                <label class="field-label" for="quiet-end">静默结束（家庭时间）</label>
+                <input id="quiet-end" class="md-input" type="time" required />
+              </div>
             </div>
             <div class="field">
               <label class="field-label" for="set-webhook">家庭私群提醒 Webhook</label>
@@ -1877,8 +1919,7 @@
             </div>
             </fieldset>
           </form>
-          <button class="btn btn-text btn-sm" type="button" onclick="runAction(loadWebhookSettings())">重新读取配置</button>
-          <div id="dt-sync-sources" class="body-sm"></div>
+          <div id="dt-sync-sources" style="display: grid; gap: 8px;"></div>
           <p id="dt-sync-result" class="body-sm" role="status"></p>
           <div id="webhook-alerts-list" style="display: grid; gap: 6px;"></div>
         </div>
@@ -2585,7 +2626,7 @@
       });
       if (tab === 'today') loadToday();
       if (tab === 'growth') { loadGrowthAnalytics(); runAction(loadGrowth()); runAction(loadMemories()); loadConversations(); }
-      if (tab === 'skills') { loadStudentSkills(); runAction(loadDictations()); }
+      if (tab === 'skills') { loadStudentSkills(); }
       if (tab === 'settings') { refreshAuthStatus(); loadWebhookSettings(); loadGuardianPet(); loadCustomTasks(); loadBackendCapabilities(); loadStudentTimetable(); loadScheduledRoutines(); }
     }
 
@@ -2608,20 +2649,28 @@
       if (subTitle) subTitle.textContent = `${sub.book_title}（${sub.series} · 共 ${sub.total_units} 个单元）`;
       if (pctBadge) pctBadge.textContent = `已掌握 ${sub.mastered_units}/${sub.total_units} 单元 (${sub.progress_pct}%)`;
       const stStyle = {
-        mastered: 'background:#1F6B4B;color:#FFFFFF;',
+        mastered: 'background:#E6F4EA;color:#137333;',
+        practiced: 'background:#E8F0FE;color:#174EA6;',
+        needs_review: 'background:#FEF3F2;color:#B42318;',
         in_progress: 'background:#FEF6E4;color:#B54708;',
-        not_started: 'background:#F1EFEA;color:#5F6B64;',
+        not_started: 'background:#F1F5F9;color:#64748B;',
       };
       if (unitBox) {
         unitBox.innerHTML = (sub.units || []).length
           ? sub.units.map(u => `
-              <article class="md-card md-card-tonal" style="padding:12px;">
+              <article class="md-card md-card-tonal" style="padding:14px; gap:8px;">
                 <div class="asg-header">
                   <strong style="font-size:0.9rem;">第 ${u.unit_index} 单元 · ${escapeHtml(u.title)}</strong>
                   <span class="badge" style="${stStyle[u.status] || ''}">${escapeHtml(u.status_cn)}</span>
                 </div>
-                ${(u.evidence || []).map(text => `<p class="body-sm">${escapeHtml(text)}</p>`).join('')}
-                ${(u.lessons || []).length ? `<div class="body-sm" style="margin-top:4px;">${escapeHtml(u.lessons.slice(0, 4).join(' / '))}</div>` : ''}
+                ${(u.practice_total > 0 || u.score !== null && u.score !== undefined) ? `
+                  <div class="badge-row">
+                    ${u.practice_total > 0 ? `<span class="unit-pill">练习 ${u.practice_done || 0}/${u.practice_total}</span>` : ''}
+                    ${u.score !== null && u.score !== undefined ? `<span class="badge badge-primary">单元卷 ${u.score} 分</span>` : ''}
+                  </div>` : ''}
+                ${(u.weak_points || []).length ? `<div class="badge-row">${u.weak_points.map(w => `<span class="weak-pill">待巩固：${escapeHtml(w)}</span>`).join('')}</div>` : ''}
+                ${(u.evidence || []).slice(0, 2).map(text => `<p class="body-sm">${escapeHtml(text)}</p>`).join('')}
+                ${(u.lessons || []).length ? `<div class="body-sm" style="color:#64748B;">${escapeHtml(u.lessons.slice(0, 4).join(' / '))}</div>` : ''}
               </article>
             `).join('')
           : '<div class="body-sm">该年级此学科暂无目录数据</div>';
@@ -3238,8 +3287,11 @@
         const renderAsgCard = (a) => `
           <article class="md-card ${a.completed ? 'is-done' : ''}">
             <div class="asg-header">
-              <div>
-                <h3 class="asg-title">${escapeHtml(a.subject)} · ${escapeHtml(a.page_ref || '课内作业')}</h3>
+              <div style="display:grid;gap:4px;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <h3 class="asg-title">${escapeHtml(a.subject)} · ${escapeHtml(a.page_ref || '课内作业')}</h3>
+                  ${a.unit_label ? `<span class="unit-pill">${escapeHtml(a.unit_label)}</span>` : ''}
+                </div>
                 <div class="asg-meta">${escapeHtml(a.content)}</div>
                 <div class="body-sm">${escapeHtml([a.item_range, a.due_at && ('截止 ' + formatLocalDateTime(a.due_at)), submissionLabels[a.submission_mode]].filter(Boolean).join(' · '))}</div>
               </div>
@@ -3915,13 +3967,25 @@
             addGroupRow({conversation_id, student_id: ids.length === 1 ? ids[0] : ''});
           }
         }
-        document.getElementById('dt-sync-sources').innerHTML = (d.sync_sources || []).map(source =>
-          `<p>${escapeHtml(STUDENTS[source.student_id]?.name)} · ${escapeHtml(source.conversation_id)} · ${escapeHtml(syncLabels[source.status] || source.status)}<br>
-          上次接收：${escapeHtml(formatLocalDateTime(source.last_received_at) || '暂无')} · 上次成功：${escapeHtml(formatLocalDateTime(source.last_success_at) || '暂无')}</p>`
-        ).join('');
-        document.getElementById('webhook-alerts-list').innerHTML = (d.recent_alerts || []).map(a =>
-          `<div class="body-sm">${escapeHtml(alertLabel(a.status))} · ${escapeHtml(a.summary)}</div>`
-        ).join('');
+        document.getElementById('dt-sync-sources').innerHTML = (d.sync_sources || []).map(source => {
+          const ok = source.status === 'ok' || source.status === 'no_new';
+          return `<div class="status-line">
+            <span style="display:inline-flex;align-items:center;gap:6px;">
+              <span class="status-dot ${ok ? 'ok' : 'neutral'}"></span>
+              <strong>${escapeHtml(STUDENTS[source.student_id]?.name || '家庭')}</strong> · ${escapeHtml(syncLabels[source.status] || source.status)}
+            </span>
+            <span class="body-sm">上次成功：${escapeHtml(formatLocalDateTime(source.last_success_at) || '暂无')}</span>
+          </div>`;
+        }).join('');
+        const latestAlert = (d.recent_alerts || [])[0];
+        document.getElementById('webhook-alerts-list').innerHTML = latestAlert
+          ? `<div class="status-line">
+              <span style="display:inline-flex;align-items:center;gap:6px;">
+                <span class="status-dot ${latestAlert.status === 'sent' ? 'ok' : (String(latestAlert.status || '').startsWith('failed') ? 'err' : 'neutral')}"></span>
+                <strong>最近投递：${escapeHtml(alertLabel(latestAlert.status))}</strong> · ${escapeHtml(latestAlert.summary)}
+              </span>
+            </div>`
+          : '';
         fields.disabled = false;
       } catch (err) {
         if (!(err instanceof StaleContext)) showSnackbar(`配置读取失败，请重新读取：${err.message}`);

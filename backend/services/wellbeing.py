@@ -423,6 +423,30 @@ def build_growth_analytics(
                     if detail not in evidence:
                         evidence.append(detail)
             from backend.models import UnitMasteryRecord
+            from backend.services.unit_mastery import SUBJECT_TO_KEY, extract_unit_index_from_text
+
+            # Count homework/practice items linked to this specific unit
+            unit_practice_total = 0
+            unit_practice_done = 0
+            for a in assignments:
+                a_skey = SUBJECT_TO_KEY.get((a.subject or "").strip().lower()) or SUBJECT_TO_KEY.get((a.subject or "").strip())
+                if a_skey != sub["subject_key"]:
+                    continue
+                a_text = f"{a.page_ref or ''} {a.content or ''}"
+                a_uidx = extract_unit_index_from_text(a_text)
+                matched_u = (
+                    (a_uidx == u["unit_index"])
+                    or (len(u_title) >= 2 and u_title in a_text)
+                    or any(len(ls) >= 2 and ls in a_text for ls in lessons)
+                )
+                if matched_u:
+                    unit_practice_total += 1
+                    if a.completed:
+                        unit_practice_done += 1
+            if unit_practice_done > 0:
+                statuses.add("practiced")
+            elif unit_practice_total > 0:
+                statuses.add("in_progress")
 
             um_row = db.scalar(
                 select(UnitMasteryRecord).where(
@@ -447,16 +471,16 @@ def build_growth_analytics(
                     statuses.add("in_progress")
 
             if "needs_review" in statuses:
-                st, st_cn = "needs_review", f"待巩固（卷面 {exam_score}分）" if exam_score is not None else "待巩固"
+                st, st_cn = "needs_review", f"待巩固 · {exam_score}分" if exam_score is not None else "待巩固"
                 active_cnt += 1
             elif "mastered" in statuses:
-                st, st_cn = "mastered", f"已掌握（卷面 {exam_score}分）" if exam_score is not None else "有单元独立复练证据"
+                st, st_cn = "mastered", f"已掌握 · {exam_score}分" if exam_score is not None else "已掌握"
                 mastered_cnt += 1
             elif "practiced" in statuses:
-                st, st_cn = "practiced", "已练习"
+                st, st_cn = "practiced", f"已练 {unit_practice_done} 项" if unit_practice_done else "已练习"
                 active_cnt += 1
             elif statuses:
-                st, st_cn = "in_progress", "学习中"
+                st, st_cn = "in_progress", f"进行中 ({unit_practice_done}/{unit_practice_total})" if unit_practice_total else "学习中"
                 active_cnt += 1
             else:
                 st, st_cn = "not_started", "暂无记录"
@@ -469,6 +493,8 @@ def build_growth_analytics(
                     "status_cn": st_cn,
                     "score": exam_score,
                     "weak_points": weak_points,
+                    "practice_total": unit_practice_total,
+                    "practice_done": unit_practice_done,
                     "evidence": evidence,
                 }
             )

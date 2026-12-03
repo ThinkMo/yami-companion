@@ -229,6 +229,61 @@ def record_unit_exam_result(
     }
 
 
+def resolve_assignment_unit(
+    student: Optional[Student],
+    subject: str,
+    content: str,
+    page_ref: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Map an assignment/practice item to a real curriculum unit (index + title) for the student."""
+    if student is None:
+        return None
+    skey = SUBJECT_TO_KEY.get((subject or "").strip().lower()) or SUBJECT_TO_KEY.get((subject or "").strip())
+    if not skey:
+        return None
+
+    from backend.services.textbook_catalog import get_student_textbook_curriculum
+
+    text = f"{page_ref or ''} {content or ''}".strip()
+    explicit_idx = extract_unit_index_from_text(text)
+
+    try:
+        curriculum = get_student_textbook_curriculum(grade=student.grade, textbook_version_raw=student.textbook_version)
+    except Exception:
+        curriculum = []
+
+    sub_data = next((c for c in curriculum if c.get("subject_key") == skey), None)
+    units = (sub_data or {}).get("units") or []
+
+    if explicit_idx is not None:
+        matched = next((u for u in units if u.get("unit_index") == explicit_idx), None)
+        title = matched["title"] if matched else f"第{explicit_idx}单元"
+        return {
+            "unit_index": explicit_idx,
+            "unit_title": title,
+            "unit_label": f"第{explicit_idx}单元 · {title}" if matched else f"第{explicit_idx}单元",
+        }
+
+    # Match by unit title or lesson title when no explicit "第X单元" is written
+    for u in units:
+        u_title = str(u.get("title") or "").strip()
+        if len(u_title) >= 2 and u_title in text:
+            return {
+                "unit_index": u["unit_index"],
+                "unit_title": u_title,
+                "unit_label": f"第{u['unit_index']}单元 · {u_title}",
+            }
+        for lesson in u.get("lessons") or []:
+            ls = str(lesson).strip()
+            if len(ls) >= 2 and ls in text:
+                return {
+                    "unit_index": u["unit_index"],
+                    "unit_title": u_title,
+                    "unit_label": f"第{u['unit_index']}单元 · {u_title}",
+                }
+    return None
+
+
 def list_unit_mastery(db: Session, family_id: str, student_id: str) -> list[dict[str, Any]]:
     rows = list(
         db.scalars(

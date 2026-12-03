@@ -332,6 +332,16 @@ def guardian_today(
         for r in class_perf_rows
     ]
 
+    from backend.services.unit_mastery import resolve_assignment_unit
+
+    stu_obj = db.get(Student, student_id)
+    for item in today_asgs:
+        uinfo = resolve_assignment_unit(stu_obj, item.get("subject") or "", item.get("content") or "", item.get("page_ref"))
+        if uinfo:
+            item["unit_index"] = uinfo["unit_index"]
+            item["unit_title"] = uinfo["unit_title"]
+            item["unit_label"] = uinfo["unit_label"]
+
     from backend.services.timetable import build_today_timetable_context
 
     timetable_ctx = build_today_timetable_context(
