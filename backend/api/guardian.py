@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Literal, Optional
 import uuid
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Response
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
@@ -1533,6 +1533,76 @@ def guardian_save_timetable(
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.post("/students/{student_id}/timetable/ocr")
+async def guardian_ocr_timetable(
+    student_id: str,
+    request: Request,
+    x_family_id: str = Depends(get_current_family_id),
+    db: Session = Depends(get_db),
+):
+    """Parse a timetable photo (base64 data URL or raw image body) into Mon-Fri schedule via Vision LLM."""
+    import asyncio
+    import base64
+    from backend.agent.dingtalk_agent import _call_multimodal_doubao_seed
+
+    stu = db.get(Student, student_id)
+    if stu is None or stu.family_id != x_family_id:
+        raise HTTPException(status_code=403, detail="student_outside_family")
+
+    ct = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    image_bytes = b""
+    mime = "image/jpeg"
+    if ct == "application/json":
+        payload = await request.json()
+        raw_b64 = str(payload.get("image_base64") or "").strip()
+        if raw_b64.startswith("data:") and "," in raw_b64:
+            hdr, raw_b64 = raw_b64.split(",", 1)
+            if "image/png" in hdr:
+                mime = "image/png"
+            elif "image/webp" in hdr:
+                mime = "image/webp"
+        try:
+            image_bytes = base64.b64decode(raw_b64)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="invalid_image_base64") from exc
+    else:
+        buf = bytearray()
+        async for chunk in request.stream():
+            if len(buf) + len(chunk) > 6 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="image_too_large")
+            buf.extend(chunk)
+        image_bytes = bytes(buf)
+        if ct in ("image/png", "image/jpeg", "image/webp"):
+            mime = ct
+
+    if len(image_bytes) < 64:
+        raise HTTPException(status_code=400, detail="empty_image")
+
+    parsed, provider = await asyncio.to_thread(
+        _call_multimodal_doubao_seed,
+        user_text="这是一张学生的每周课程表照片，请准确提取周一到周五每天的课程列表，生成 set_timetable 动作，键为\"1\"到\"5\"，值为按节次排列的学科简称数组。",
+        context_text=f"学生：{stu.name}（{stu.grade}年级）",
+        image_bytes=image_bytes,
+        mime_type=mime,
+    )
+    schedule: dict[str, list[str]] = {"1": [], "2": [], "3": [], "4": [], "5": []}
+    if isinstance(parsed, dict):
+        raw_sched = parsed.get("schedule") if isinstance(parsed.get("schedule"), dict) else None
+        if raw_sched is None:
+            for act in parsed.get("actions") or []:
+                if isinstance(act, dict) and act.get("type") == "set_timetable" and isinstance(act.get("schedule"), dict):
+                    raw_sched = act["schedule"]
+                    break
+        if isinstance(raw_sched, dict):
+            for k in ("1", "2", "3", "4", "5"):
+                vals = raw_sched.get(k) or raw_sched.get(int(k)) or []
+                if isinstance(vals, list):
+                    schedule[k] = [str(v).strip() for v in vals if str(v).strip()]
+    if not any(schedule.values()):
+        raise HTTPException(status_code=422, detail="未识别到课表内容，请确认已配置视觉模型密钥并拍摄清晰的课程表照片")
+    return {"schedule": schedule, "provider": provider}
 
 
 @router.get("/routines")

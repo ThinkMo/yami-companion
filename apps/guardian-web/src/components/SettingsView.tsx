@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Bell,
+  Camera,
   Cloud,
   Cpu,
   Download,
@@ -15,6 +16,7 @@ import {
   UserPlus,
 } from "lucide-react";
 import { PetHousePanel } from "@/components/PetHousePanel";
+import { TimetableGrid } from "@/components/TimetableGrid";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -173,13 +175,14 @@ export function SettingsView({
   const [newStuGrade, setNewStuGrade] = useState("4");
 
   // Sub-tab 2: Timetable & Routines
-  const [timetable, setTimetable] = useState<Record<string, string>>({
-    "1": "",
-    "2": "",
-    "3": "",
-    "4": "",
-    "5": "",
+  const [timetable, setTimetable] = useState<Record<string, string[]>>({
+    "1": [],
+    "2": [],
+    "3": [],
+    "4": [],
+    "5": [],
   });
+  const [savingTimetable, setSavingTimetable] = useState(false);
   const [routines, setRoutines] = useState<RoutineItem[]>([]);
   const [rTitle, setRTitle] = useState("");
   const [rTime, setRTime] = useState("17:10");
@@ -189,6 +192,8 @@ export function SettingsView({
   const [customTasks, setCustomTasks] = useState<CustomTaskItem[]>([]);
   const [ctTitle, setCtTitle] = useState("");
   const [ctCadence, setCtCadence] = useState<"once" | "daily" | "weekdays">("once");
+  const [ctFilter, setCtFilter] = useState<"all" | "active" | "paused">("all");
+  const [ocrLoading, setOcrLoading] = useState(false);
 
   // Sub-tab 3: Devices & DingTalk (Full Parity!)
   const [pairCode, setPairCode] = useState("");
@@ -257,11 +262,13 @@ export function SettingsView({
     )
       .then((res) => {
         const sc = res.schedule || {};
-        const next: Record<string, string> = {};
-        for (const w of WEEKDAYS) {
-          next[w.key] = (sc[w.key] || []).join("、");
-        }
-        setTimetable(next);
+        setTimetable({
+          "1": Array.isArray(sc["1"]) ? sc["1"] : [],
+          "2": Array.isArray(sc["2"]) ? sc["2"] : [],
+          "3": Array.isArray(sc["3"]) ? sc["3"] : [],
+          "4": Array.isArray(sc["4"]) ? sc["4"] : [],
+          "5": Array.isArray(sc["5"]) ? sc["5"] : [],
+        });
       })
       .catch(() => {});
 
@@ -322,24 +329,67 @@ export function SettingsView({
     }
   }
 
-  async function saveTimetable(e: React.FormEvent) {
-    e.preventDefault();
+  async function handleTimetablePhoto(file: File) {
     if (!studentId) return;
-    const schedule: Record<string, string[]> = {};
-    for (const w of WEEKDAYS) {
-      schedule[w.key] = (timetable[w.key] || "")
-        .split(/[,，、\s]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
+    setOcrLoading(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("读取图片失败"));
+        reader.readAsDataURL(file);
+      });
+      const res = await apiFetch<{ schedule: Record<string, string[]>; provider?: string }>(
+        `/v1/guardian/students/${studentId}/timetable/ocr`,
+        {
+          method: "POST",
+          body: JSON.stringify({ image_base64: dataUrl }),
+        }
+      );
+      setTimetable({
+        "1": Array.isArray(res.schedule?.["1"]) ? res.schedule["1"] : [],
+        "2": Array.isArray(res.schedule?.["2"]) ? res.schedule["2"] : [],
+        "3": Array.isArray(res.schedule?.["3"]) ? res.schedule["3"] : [],
+        "4": Array.isArray(res.schedule?.["4"]) ? res.schedule["4"] : [],
+        "5": Array.isArray(res.schedule?.["5"]) ? res.schedule["5"] : [],
+      });
+      onToast("课表图片识别完成，请核对后点击「保存课表」");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "课表识别失败", "err");
+    } finally {
+      setOcrLoading(false);
     }
+  }
+
+  async function revokeCameraAndPurge() {
+    if (!studentId) return;
+    if (!window.confirm("确定关闭摄像头授权并清空该孩子的历史照片？")) return;
+    try {
+      await apiFetch(`/v1/guardian/students/${studentId}/settings`, {
+        method: "PATCH",
+        body: JSON.stringify({ camera_consent: false }),
+      });
+      setCameraConsent(false);
+      onToast("已撤回摄像头授权并清空历史照片");
+      await onRefreshStudents();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "操作失败", "err");
+    }
+  }
+
+  async function saveTimetable() {
+    if (!studentId) return;
+    setSavingTimetable(true);
     try {
       await apiFetch(`/v1/guardian/students/${studentId}/timetable`, {
         method: "PUT",
-        body: JSON.stringify({ schedule }),
+        body: JSON.stringify({ schedule: timetable }),
       });
-      onToast("每周课表已保存");
+      onToast("每周课程表已保存");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "课表保存失败", "err");
+    } finally {
+      setSavingTimetable(false);
     }
   }
 
@@ -697,7 +747,18 @@ export function SettingsView({
                         仅用于「帮我看这道题」启发讲解与书桌查看，不用于作业留证
                       </span>
                     </div>
-                    <Switch checked={cameraConsent} onCheckedChange={setCameraConsent} />
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <Switch checked={cameraConsent} onCheckedChange={setCameraConsent} />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="text-destructive hover:text-destructive"
+                        onClick={revokeCameraAndPurge}
+                      >
+                        清空照片
+                      </Button>
+                    </div>
                   </div>
                 </div>
 
@@ -715,129 +776,145 @@ export function SettingsView({
         {/* Sub-tab 2: Timetable, Custom Tasks & Routines */}
         <TabsContent value="schedule" className="flex flex-col gap-4">
           <Card>
-            <CardHeader>
-              <CardTitle>自定义任务（单次 / 周期）</CardTitle>
-              <CardDescription>
-                在此统一配置临时单次加练或每天/工作日周期习惯，将自动出现在「今日」页供孩子打卡
-              </CardDescription>
+            <CardHeader className="flex-row flex-wrap items-center justify-between gap-3 space-y-0">
+              <div className="flex flex-col gap-1">
+                <CardTitle>自定义任务（单次 / 周期）</CardTitle>
+                <CardDescription>
+                  在此统一配置临时单次加练或每天/工作日周期习惯，将自动出现在「今日」页供孩子打卡
+                </CardDescription>
+              </div>
+              <div className="inline-flex rounded-lg bg-muted p-0.5 text-xs">
+                {(
+                  [
+                    ["all", "全部"],
+                    ["active", "进行中"],
+                    ["paused", "已暂停"],
+                  ] as const
+                ).map(([k, lbl]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setCtFilter(k)}
+                    className={
+                      ctFilter === k
+                        ? "rounded-md bg-card px-2.5 py-1 font-medium text-foreground shadow-xs cursor-pointer"
+                        : "rounded-md px-2.5 py-1 text-muted-foreground hover:text-foreground cursor-pointer"
+                    }
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
             </CardHeader>
             <CardContent className="flex flex-col gap-4">
-              <form onSubmit={addCustomTask} className="flex flex-wrap items-end gap-2.5">
-                <div className="flex flex-col gap-1.5 flex-1 min-w-[180px]">
+              <form
+                onSubmit={addCustomTask}
+                className="rounded-lg border border-border bg-muted/25 p-4 flex flex-col gap-3"
+              >
+                <div className="flex flex-col gap-1.5">
                   <Label htmlFor="ct-title">任务内容</Label>
                   <Input
                     id="ct-title"
                     value={ctTitle}
                     onChange={(e) => setCtTitle(e.target.value)}
-                    placeholder="例如：课外阅读 20 分钟 / 口算 1 页"
+                    placeholder="例如：课外阅读 20 分钟 / 口算 1 页 / 练琴 15 分钟"
                     required
                   />
                 </div>
-                <div className="flex flex-col gap-1.5 w-36">
-                  <Label>执行频率</Label>
-                  <Select
-                    value={ctCadence}
-                    onValueChange={(v) => setCtCadence(v as "once" | "daily" | "weekdays")}
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectGroup>
-                        <SelectItem value="once">仅今天（单次）</SelectItem>
-                        <SelectItem value="daily">每天（周期）</SelectItem>
-                        <SelectItem value="weekdays">工作日（周期）</SelectItem>
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-medium text-muted-foreground">执行频率：</span>
+                    <div className="inline-flex rounded-lg border border-border bg-card p-0.5 text-xs">
+                      {(
+                        [
+                          ["once", "仅今天（单次）"],
+                          ["daily", "每天（周期）"],
+                          ["weekdays", "工作日（周期）"],
+                        ] as const
+                      ).map(([val, lbl]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          onClick={() => setCtCadence(val)}
+                          className={
+                            ctCadence === val
+                              ? "rounded-md bg-primary px-3 py-1.5 font-medium text-primary-foreground shadow-xs cursor-pointer"
+                              : "rounded-md px-3 py-1.5 text-muted-foreground hover:text-foreground cursor-pointer"
+                          }
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <Button type="submit">
+                    <Plus className="size-4" />
+                    添加任务
+                  </Button>
                 </div>
-                <Button type="submit" size="sm">
-                  <Plus className="size-3.5" />
-                  添加任务
-                </Button>
               </form>
 
-              <Separator />
-
               <div className="flex flex-col gap-2">
-                {customTasks.length === 0 ? (
-                  <p className="text-xs text-muted-foreground py-3">暂未配置自定义任务</p>
+                {customTasks.filter((ct) =>
+                  ctFilter === "all" ? true : ct.status === ctFilter
+                ).length === 0 ? (
+                  <p className="text-xs text-muted-foreground py-3">暂无匹配的自定义任务</p>
                 ) : (
-                  customTasks.map((ct) => {
-                    const label =
-                      ct.cadence === "once"
-                        ? "单次"
-                        : ct.cadence === "weekdays"
-                        ? "工作日"
-                        : "每天";
-                    return (
-                      <div
-                        key={ct.id}
-                        className="flex items-center justify-between gap-3 rounded-lg border border-border px-3.5 py-2.5"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <Badge variant={ct.cadence === "once" ? "outline" : "accent"}>
-                            {label}
-                          </Badge>
-                          <span className="text-sm font-medium truncate">{ct.title}</span>
-                          {ct.cadence !== "once" && ct.streak_days > 0 && (
-                            <span className="text-xs text-muted-foreground shrink-0">
-                              连续 {ct.streak_days} 天
-                            </span>
-                          )}
+                  customTasks
+                    .filter((ct) => (ctFilter === "all" ? true : ct.status === ctFilter))
+                    .map((ct) => {
+                      const label =
+                        ct.cadence === "once"
+                          ? "单次"
+                          : ct.cadence === "weekdays"
+                          ? "工作日"
+                          : "每天";
+                      return (
+                        <div
+                          key={ct.id}
+                          className="flex items-center justify-between gap-3 rounded-lg border border-border px-3.5 py-2.5"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <Badge variant={ct.cadence === "once" ? "outline" : "accent"}>
+                              {label}
+                            </Badge>
+                            <span className="text-sm font-medium truncate">{ct.title}</span>
+                            {ct.cadence !== "once" && ct.streak_days > 0 && (
+                              <span className="text-xs text-muted-foreground shrink-0">
+                                连续 {ct.streak_days} 天
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <Switch
+                              checked={ct.status === "active"}
+                              onCheckedChange={(v) => toggleCustomTaskStatus(ct, v)}
+                            />
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="size-8 text-muted-foreground hover:text-destructive"
+                              onClick={() => deleteCustomTask(ct.id)}
+                            >
+                              <Trash2 className="size-4" />
+                            </Button>
+                          </div>
                         </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <Switch
-                            checked={ct.status === "active"}
-                            onCheckedChange={(v) => toggleCustomTaskStatus(ct, v)}
-                          />
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="size-8 text-muted-foreground hover:text-destructive"
-                            onClick={() => deleteCustomTask(ct.id)}
-                          >
-                            <Trash2 className="size-4" />
-                          </Button>
-                        </div>
-                      </div>
-                    );
-                  })
+                      );
+                    })
                 )}
               </div>
             </CardContent>
           </Card>
 
-          <Card>
-            <CardHeader>
-              <CardTitle>每周课表</CardTitle>
-              <CardDescription>
-                按天填写课程（用顿号或空格分隔），将在「今日」页顶部展示并与当日作业联动
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <form onSubmit={saveTimetable} className="flex flex-col gap-3">
-                {WEEKDAYS.map((w) => (
-                  <div key={w.key} className="grid grid-cols-[56px_1fr] items-center gap-3">
-                    <Label>{w.label}</Label>
-                    <Input
-                      value={timetable[w.key] || ""}
-                      onChange={(e) =>
-                        setTimetable((prev) => ({ ...prev, [w.key]: e.target.value }))
-                      }
-                      placeholder="例如：语文、数学、英语、体育"
-                    />
-                  </div>
-                ))}
-                <div className="flex justify-end pt-2">
-                  <Button type="submit" size="sm">
-                    <Save className="size-3.5" />
-                    保存课表
-                  </Button>
-                </div>
-              </form>
-            </CardContent>
-          </Card>
+          <TimetableGrid
+            schedule={timetable}
+            ocrLoading={ocrLoading}
+            saving={savingTimetable}
+            onChange={setTimetable}
+            onSave={saveTimetable}
+            onUploadPhoto={handleTimetablePhoto}
+          />
 
           <Card>
             <CardHeader>

@@ -471,7 +471,45 @@ export function GrowthView({
               </CardTitle>
               <CardDescription>按日期筛选孩子与 Mosaico 的伴学对话</CardDescription>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs px-2"
+                onClick={() => {
+                  const d = new Date();
+                  setConvDay(
+                    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+                      d.getDate()
+                    ).padStart(2, "0")}`
+                  );
+                }}
+              >
+                今天
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs px-2"
+                onClick={() => {
+                  const d = new Date(Date.now() - 86400000);
+                  setConvDay(
+                    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+                      d.getDate()
+                    ).padStart(2, "0")}`
+                  );
+                }}
+              >
+                昨天
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs px-2"
+                onClick={() => setConvDay("")}
+              >
+                全部
+              </Button>
               <Input
                 type="date"
                 value={convDay}
