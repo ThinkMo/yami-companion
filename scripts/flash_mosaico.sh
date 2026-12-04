@@ -109,6 +109,11 @@ else
 fi
 export EXTRA_CFLAGS="-DYAMI_BACKEND_URL=\"${BACKEND_URL}\""
 
+# Force bundle_embed.S re-assembly whenever ui/main.json is newer than the cached GSP embed object
+if [[ -f build/esp-idf/app_hello/gsp_gen_bundle/bundle_embed.S && components/app_hello/ui/main.json -nt build/esp-idf/app_hello/gsp_gen_bundle/bundle_embed.S ]]; then
+  rm -rf build/esp-idf/app_hello/gsp_gen_bundle
+fi
+
 echo "==> Building ESP-Mosaico Yami firmware..."
 idf.py build
 
