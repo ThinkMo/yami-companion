@@ -5,7 +5,7 @@
        "name": "status_label",
        "bind": "status_label",
 -      "font_charset": " %+./0123456789:L[]v·…专业中习了今伙伴作倾光养写听唤回园坪备太学定宠室察小屋币带幻庄开待心态思日星暖木朽林架梦棒注温热爬狗猫生甲盒空窝答箱米粮纸绑考花芽草虫观设语醒阳雨音食饮饱饲馨！（），？"
-+      "font_charset": " !%+,-./0123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ[]abcdefghijklmnopqrstuvwxyz·…。一七三下专业中主乐九习了二五今令任伙伴住体作你信倒倾元光入八六养册写出前加务十单口右听和唤四回园固坪备复太好始学完定宝宠室察对小屋左巩已币带幻庄开当待心态思息成我拍按换提数文日时星暖朗木本术朽林架梦棒此油法注温热然爬物狗猫生由甲番盒码示禾科空窝第等答箱米粮紫纸练绑继续编网美考联育背自色花芽英茄草虫行观计设话语说诵读课输返进道配醒量钟键长阅阳雨零音页项预题食饮饱饲馨默！（），：？"
++      "font_charset": " !%()+,-./0123456789:?ABCDEFGHIJKLMNOPQRSTUVWXYZ[]abcdefghijklmnopqrstuvwxyz·…。一七三下专业中主乐九习了二云五今令任伙伴住体作你信倒倾元光入全八六养册写出分前加务十单去口右吧听和唤四回园固在坪备复太好始学守完定宝宠室家察对小尾屋巡左巩已巴币带幻庄开当待心态思息成我扑拍按换探提摇数文旁日时星暖朗木本术朽林架梦棒此油法注温游热然爬物狗猫玩生由甲番盆盒着码示禾科秒空窝端第等答算箱米粮紫纸练绑继续编网美翅考联育背膀自色花芽英茄草虫行观计设话语说诵请读课输返进道配醒里量钟键长闪阅阳险雨零音页项预题食饮饱饲馨默龙！（），：？"
      },
      {
        "type": "label",
@@ -27,7 +27,7 @@
        "name": "main_title",
        "bind": "main_title",
 -      "font_charset": " %+./0123456789:L[]v·…一三专业中乐习亮今仙作你偶元光兜全养册写听哈回园在坪基士大天奇好子学宇完宝室察小屋币布带幻庄待态思怡成我戟数文日明星暖朗木朵朽林果架柯梓梦橘欣正毛注浩涵温热然爬狗独猫生甲盒禾科空窝笑等答箱米糖纸练网考联航花芽英草虫观角语说请诺读课象轩金长阳雨音饲馨！（），？"
-+      "font_charset": " !%+,-./0123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ[]abcdefghijklmnopqrstuvwxyz·…。一七三下专业中主乐九习了二五亮今仙令任伙伴住体作你信倒倾偶元光兜入全八六养册写出前加务十单口右听和哈唤四回园固在坪基士备复大天太奇好始子学宇完定宝宠室察对小屋左巩已币布带幻庄开当待态思怡息成我戟拍按换提数文日时明星暖朗木本术朵朽林果架柯梓梦棒橘欣正此毛油法注浩涵温热然爬物狗独猫生由甲番盒码示禾科空窝笑第等答箱米粮糖紫纸练绑继续编网美考联育背自航色花芽英茄草虫行观角计设话语说诵请诺读课象轩输返进道配醒量金钟键长阅阳雨零音页项预题饲馨默！（），：？"
++      "font_charset": " !%()+,-./0123456789:?ABCDEFGHIJKLMNOPQRSTUVWXYZ[]abcdefghijklmnopqrstuvwxyz·…。一七三下专业中主乐九习了二云五亮今仙令任伙伴住体作你信倒倾偶元光兜入全八六养册写出分前加务十单去口右吧听和哈唤四回园固在坪基士备复大天太奇好始子学宇守完定宝宠室家察对小尾屋巡左巩已巴币布带幻庄开当待态思怡息成我戟扑拍按换探提摇数文旁日时明星暖朗木本术朵朽林果架柯梓梦棒橘欣正此毛油法注浩涵温游热然爬物狗独猫玩生由甲番盆盒着码示禾科秒空窝端笑第等答算箱米粮糖紫纸练绑继续编网美翅考联育背膀自航色花芽英茄草虫行观角计设话语说诵请诺读课象轩输返进道配醒里量金钟键长闪阅阳险雨零音页项预题食饲馨默龙！（），：？"
      },
      {
        "type": "label",
@@ -36,7 +36,7 @@
        "name": "sub_line",
        "bind": "sub_line",
 -      "font_charset": " %+./0123456789:L[]v·…业今作入全冻前头奇完家对小币干当待成日曲此猫码端第糖罐肉蕉输配量长音项餐香骨鱼鲜黑！（），？"
-+      "font_charset": " !%+,-./0123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ[]abcdefghijklmnopqrstuvwxyz·…。一七三下专业中主乐九习了二五今令任伙伴住体作你信倒倾元入全八六册写冻出前加务十单口右听和唤四回固备复太头奇好始学完定宝宠家对小屋左巩已币干开当待思息成我拍按换提数文日时曲朗本术棒此油法注然物猫由番码示禾科端第等答米粮糖紫练绑继续编罐网美考联肉育背自色芽英茄蕉行计设话语说诵读课输返进道配醒量钟键长阅零音页项预题餐香骨鱼鲜黑默！（），：？"
++      "font_charset": " !%()+,-./0123456789:?ABCDEFGHIJKLMNOPQRSTUVWXYZ[]abcdefghijklmnopqrstuvwxyz·…。一七三下专业中主乐九习了二云五今令任伙伴住体作你信倒倾元光入全八六册写冻出分前加务十单去口右吧听和唤四回园固在坪备复太头奇好始学守完定宝宠室家对小尾屋巡左巩已巴币干幻庄开当待思息成我扑拍按换探提摇数文旁日时星暖曲朗木本术林梦棒此油法注温游热然物狗猫玩由番盆着码示禾科秒窝端第等答算米粮糖紫练绑继续编罐网美翅考联肉育背膀自色花芽英茄草蕉行计设话语说诵请读课输返进道配醒里量钟键长闪阅阳险雨零音页项预题食餐香馨骨鱼鲜黑默龙！（），：？"
      },
      {
        "type": "container",
@@ -57,7 +57,7 @@
        "name": "left_hint",
        "bind": "left_hint",
 -      "font_charset": " 一下主切回子宠小屋孩拍换提照物留示证词语读返选重页项题食"
-+      "font_charset": " !%+,-./0123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ[]abcdefghijklmnopqrstuvwxyz·…。一七三下专业中主乐九习了二五今令任伙伴住体作你信倒倾元入八六册写出切前加务十单口右听和唤四回固备复太好始子学孩完定宝宠对小屋左巩已币开当待思息成我拍按换提数文日时朗本术棒此油法注然照物由留番码示禾科第等答米粮紫练绑继续编网美考联育背自色芽英茄行计设证词话语说诵读课输返进选道配醒重量钟键长阅零音页项预题食默！（），：？"
++      "font_charset": " !%()+,-./0123456789:?ABCDEFGHIJKLMNOPQRSTUVWXYZ[]abcdefghijklmnopqrstuvwxyz·…。一七三下专业中主乐九习了二云五今令任伙伴住体作你信倒倾元光入全八六册写出分切前加务十单去口右吧听和唤四回园固在坪备复太好始子学孩守完定宝宠室家对小尾屋巡左巩已巴币幻庄开当待思息成我扑拍按换探提摇数文旁日时星暖朗木本术林梦棒此油法注温游热然照物狗玩由留番盆着码示禾科秒窝端第等答算米粮紫练绑继续编网美翅考联育背膀自色花芽英茄草行计设证词话语说诵请读课输返进选道配醒里重量钟键长闪阅阳险雨零音页项预题食馨默龙！（），：？"
      },
      {
        "type": "container",
@@ -78,7 +78,7 @@
        "name": "right_hint",
        "bind": "right_hint",
 -      "font_charset": " 专业中今作倾写即听喂回始完宠小屋开思成投日注物立答考返"
-+      "font_charset": " !%+,-./0123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ[]abcdefghijklmnopqrstuvwxyz·…。一七三下专业中主乐九习了二五今令任伙伴住体作你信倒倾元入八六册写出前加务十单即口右听和唤喂四回固备复太好始学完定宝宠对小屋左巩已币开当待思息成我投拍按换提数文日时朗本术棒此油法注然物由番码示禾科立第等答米粮紫练绑继续编网美考联育背自色芽英茄行计设话语说诵读课输返进道配醒量钟键长阅零音页项预题默！（），：？"
++      "font_charset": " !%()+,-./0123456789:?ABCDEFGHIJKLMNOPQRSTUVWXYZ[]abcdefghijklmnopqrstuvwxyz·…。一七三下专业中主乐九习了二云五今令任伙伴住体作你信倒倾元光入全八六册写出分前加务十单即去口右吧听和唤喂四回园固在坪备复太好始学守完定宝宠室家对小尾屋巡左巩已巴币幻庄开当待思息成我扑投拍按换探提摇数文旁日时星暖朗木本术林梦棒此油法注温游热然物狗玩由番盆着码示禾科秒窝立端第等答算米粮紫练绑继续编网美翅考联育背膀自色花芽英茄草行计设话语说诵请读课输返进道配醒里量钟键长闪阅阳险雨零音页项预题食馨默龙！（），：？"
      },
      {
        "type": "container",
@@ -120,7 +120,7 @@
  struct app_hello {
      esp_gsp_handle_t ui;
      void *poll_timer;
-@@ -48,9 +51,22 @@
+@@ -48,9 +51,23 @@
      char task_titles[3][40];
      char task_assignments[3][65];
      char visible_assignment[65];
@@ -140,10 +140,11 @@
 +    char pending_pomo_title[40];
 +    atomic_int local_complete_pushed;
 +    char local_complete_id[65];
++    int task_count;
      int pending_count;
      char pet_name[24];
      char pet_coins[12];
-@@ -92,6 +108,16 @@
+@@ -92,6 +109,16 @@
      remember_error(s, gsp_hello_pose_cheer_set_visible(s->ui, pose == 3));
  }
  
@@ -160,7 +161,7 @@
  static void render_ui(struct app_hello *s)
  {
      const char *stu_name = s->student_names[s->student == 0 ? 0 : 1];
-@@ -104,8 +130,7 @@
+@@ -104,8 +131,7 @@
          remember_error(s, gsp_hello_mode_tag_set_text(s->ui, "语音"));
          remember_error(s, gsp_hello_main_title_set_text(s->ui, "我在听，请说"));
          remember_error(s, gsp_hello_sub_line_set_text(s->ui, ""));
@@ -170,7 +171,7 @@
          return;
      }
      if (s->voice_state == YAMI_VOICE_THINKING) {
-@@ -115,8 +140,7 @@
+@@ -115,8 +141,7 @@
          remember_error(s, gsp_hello_mode_tag_set_text(s->ui, "语音"));
          remember_error(s, gsp_hello_main_title_set_text(s->ui, "芽米思考中"));
          remember_error(s, gsp_hello_sub_line_set_text(s->ui, ""));
@@ -180,7 +181,7 @@
          return;
      }
      if (s->voice_state == YAMI_VOICE_SPEAKING) {
-@@ -126,8 +150,7 @@
+@@ -126,8 +151,7 @@
          remember_error(s, gsp_hello_mode_tag_set_text(s->ui, "语音"));
          remember_error(s, gsp_hello_main_title_set_text(s->ui, "芽米回答中"));
          remember_error(s, gsp_hello_sub_line_set_text(s->ui, ""));
@@ -190,7 +191,7 @@
          return;
      }
  
-@@ -149,8 +172,7 @@
+@@ -149,25 +173,50 @@
          remember_error(s, gsp_hello_status_label_set_text(s->ui, "芽米学习伙伴"));
          remember_error(s, gsp_hello_main_title_set_text(s->ui, title));
          remember_error(s, gsp_hello_sub_line_set_text(s->ui, sub));
@@ -200,7 +201,22 @@
          break;
      }
      case YAMI_PAGE_TASKS: {
-@@ -162,38 +184,59 @@
+         set_pose(s, 0);
++        if (s->task_count <= 0) {
++            remember_error(s, gsp_hello_status_label_set_text(s->ui, "今日作业"));
++            remember_error(s, gsp_hello_main_title_set_text(s->ui, "今日作业全完成！"));
++            remember_error(s, gsp_hello_sub_line_set_text(s->ui, "太棒了，去宠物小屋玩吧"));
++            set_bottom_hints(s, "返回主页", "宠物小屋");
++            break;
++        }
++        if (s->task_idx >= s->task_count) {
++            s->task_idx = 0;
++        }
+         char tsub[32];
+-        snprintf(tsub, sizeof(tsub), "第 %d / 3 项", s->task_idx + 1);
++        snprintf(tsub, sizeof(tsub), "第 %d / %d 项", s->task_idx + 1, s->task_count);
+         remember_error(s, gsp_hello_status_label_set_text(s->ui, "今日作业"));
+         char title[40];
          portENTER_CRITICAL(&s_task_lock);
          memcpy(title, s->task_titles[s->task_idx], sizeof(title));
          s->visible_dictation = strstr(title, "语音听写") != NULL;
@@ -211,9 +227,10 @@
          remember_error(s, gsp_hello_sub_line_set_text(s->ui, tsub));
 -        remember_error(s, gsp_hello_left_hint_set_text(s->ui, "下一项"));
 -        remember_error(s, gsp_hello_right_hint_set_text(s->ui, "开始专注"));
-+        set_bottom_hints(s, "下一项", s->visible_dictation ? "开始听写" : "定番茄钟");
-         break;
-     }
++        set_bottom_hints(s, s->task_count > 1 ? "下一项" : "返回主页",
++                         s->visible_dictation ? "开始听写" : "定番茄钟");
++        break;
++    }
 +    case YAMI_PAGE_POMO_PICK: {
 +        set_pose(s, 0);
 +        const int mins = POMO_PRESETS[s->pomo_preset_idx % 5];
@@ -227,10 +244,10 @@
 +        remember_error(s, gsp_hello_main_title_set_text(s->ui, ptitle));
 +        remember_error(s, gsp_hello_sub_line_set_text(s->ui, "设定专注番茄钟时长"));
 +        set_bottom_hints(s, "换时长", "开始专注");
-+        break;
-+    }
+         break;
+     }
      case YAMI_PAGE_FOCUS:
-         if (atomic_load(&s->focus_dictation)) {
+@@ -175,25 +224,31 @@
              set_pose(s, 1);
              remember_error(s, gsp_hello_status_label_set_text(s->ui, "语音听写"));
              remember_error(s, gsp_hello_main_title_set_text(s->ui, "开始听写"));
@@ -273,7 +290,7 @@
          break;
      case YAMI_PAGE_HERO: {
          /* Full-screen 480x480 Polaroid Pet House UI: hide legacy labels and bottom hint buttons */
-@@ -201,8 +244,7 @@
+@@ -201,8 +256,7 @@
          remember_error(s, gsp_hello_mode_tag_set_text(s->ui, ""));
          remember_error(s, gsp_hello_main_title_set_text(s->ui, ""));
          remember_error(s, gsp_hello_sub_line_set_text(s->ui, ""));
@@ -283,7 +300,7 @@
          (void)esp_gsp_canvas_invalidate(s->ui, GSP_HELLO_BIND_TOWN_CANVAS);
          break;
      }
-@@ -212,8 +254,7 @@
+@@ -212,8 +266,7 @@
          remember_error(s, gsp_hello_mode_tag_set_text(s->ui, "配对"));
          remember_error(s, gsp_hello_main_title_set_text(s->ui, s->pair_code_buf));
          remember_error(s, gsp_hello_sub_line_set_text(s->ui, "家长端输入此配对码"));
@@ -293,7 +310,21 @@
          break;
      }
  }
-@@ -248,10 +289,16 @@
+@@ -240,18 +293,28 @@
+         show_page(s, YAMI_PAGE_HERO);
+         break;
+     case YAMI_PAGE_TASKS:
+-        s->task_idx = (s->task_idx + 1) % 3;
+-        render_ui(s);
++        if (s->task_count <= 1) {
++            show_page(s, YAMI_PAGE_HOME);
++        } else {
++            s->task_idx = (s->task_idx + 1) % s->task_count;
++            render_ui(s);
++        }
+         break;
+     case YAMI_PAGE_HERO:
+         /* Left Tap on Pet Page cycles the 3 food items */
          yami_pet_cycle_food_slot(&s->pet);
          render_ui(s);
          break;
@@ -310,7 +341,7 @@
      case YAMI_PAGE_PAIR:
          show_page(s, YAMI_PAGE_HOME);
          break;
-@@ -278,7 +325,9 @@
+@@ -278,7 +341,9 @@
      case YAMI_PAGE_CHEER:
          show_page(s, YAMI_PAGE_HERO);
          break;
@@ -320,8 +351,14 @@
          show_page(s, YAMI_PAGE_TASKS);
          break;
      case YAMI_PAGE_HERO:
-@@ -300,12 +349,43 @@
+@@ -298,14 +363,49 @@
+         show_page(s, YAMI_PAGE_TASKS);
+         break;
      case YAMI_PAGE_TASKS:
++        if (s->task_count <= 0) {
++            show_page(s, YAMI_PAGE_HERO);
++            break;
++        }
          portENTER_CRITICAL(&s_task_lock);
          memcpy(s->focus_assignment, s->visible_assignment, sizeof(s->focus_assignment));
 +        memcpy(s->focus_title, s->visible_title, sizeof(s->focus_title));
@@ -365,7 +402,7 @@
          break;
      case YAMI_PAGE_CHEER:
          show_page(s, YAMI_PAGE_HERO);
-@@ -383,6 +463,25 @@
+@@ -383,6 +483,25 @@
              render_ui(s);
          }
      }
@@ -391,10 +428,11 @@
      if (atomic_exchange(&s->pending_hero_jump, 0)) {
          s->breakthrough_ticks = 45;
          yami_pet_trigger_feed_anim(&s->pet);
-@@ -403,6 +502,36 @@
+@@ -402,7 +521,37 @@
+         if ((s->anim_tick % 4) == 0) {
              yami_pet_tick(&s->pet);
              (void)esp_gsp_canvas_invalidate(s->ui, GSP_HELLO_BIND_TOWN_CANVAS);
-         }
++        }
 +    } else if (cur_pg == YAMI_PAGE_POMO_PICK && s->voice_state == YAMI_VOICE_IDLE) {
 +        const int mins = POMO_PRESETS[s->pomo_preset_idx % 5];
 +        target_ring = mins > 0 ? (mins * 100) / 30 : 0;
@@ -422,16 +460,62 @@
 +                snprintf(clock_buf, sizeof(clock_buf), "%02d:%02d", rem_sec / 60, rem_sec % 60);
 +                remember_error(s, gsp_hello_main_title_set_text(s->ui, clock_buf));
 +            }
-+        }
+         }
 +        /* Countdown ring starts at 100% (full circle) and shrinks smoothly to 0% */
 +        target_ring = rem_sec > 0 ? ((rem_sec * 100 + s->pomo_total_sec - 1) / s->pomo_total_sec) : 0;
      } else if (s->voice_state != YAMI_VOICE_IDLE) {
          const int phase = (int)(s->anim_tick % 32);
          const int tri = phase < 16 ? phase : (32 - phase);
-@@ -703,3 +832,37 @@
+@@ -444,9 +593,11 @@
+     atomic_store(&s->local_feed_slot_pushed, -1);
+     snprintf(s->student_names[0], sizeof(s->student_names[0]), "小禾");
+     snprintf(s->student_names[1], sizeof(s->student_names[1]), "乐乐");
+-    s->pending_count = 3;
++    s->pending_count = 0;
++    s->task_count = 0;
+     for (int i = 0; i < 3; ++i) {
+-        snprintf(s->task_titles[i], sizeof(s->task_titles[i]), "%s", TASK_TITLES[i]);
++        s->task_titles[i][0] = '\0';
++        s->task_assignments[i][0] = '\0';
+     }
+     snprintf(s->pet_name, sizeof(s->pet_name), "暖暖");
+     snprintf(s->pet_coins, sizeof(s->pet_coins), "45");
+@@ -588,14 +739,26 @@
+         changed = true;
+     }
+     portENTER_CRITICAL(&s_task_lock);
++    int actual = 0;
+     for (int i = 0; i < 3; ++i) {
+-        if (titles[i] && titles[i][0] && (strcmp(handle->task_titles[i], titles[i]) != 0
+-                || strcmp(handle->task_assignments[i], assignment_ids[i]) != 0)) {
+-            snprintf(handle->task_titles[i], sizeof(handle->task_titles[i]), "%s", titles[i]);
+-            snprintf(handle->task_assignments[i], sizeof(handle->task_assignments[i]), "%s", assignment_ids[i]);
++        const char *nt = (titles[i] && titles[i][0]) ? titles[i] : "";
++        const char *na = (assignment_ids[i] && assignment_ids[i][0]) ? assignment_ids[i] : "";
++        if (nt[0] != '\0') {
++            actual++;
++        }
++        if (strcmp(handle->task_titles[i], nt) != 0 || strcmp(handle->task_assignments[i], na) != 0) {
++            snprintf(handle->task_titles[i], sizeof(handle->task_titles[i]), "%s", nt);
++            snprintf(handle->task_assignments[i], sizeof(handle->task_assignments[i]), "%s", na);
+             changed = true;
+         }
+     }
++    if (handle->task_count != actual) {
++        handle->task_count = actual;
++        if (handle->task_idx >= actual) {
++            handle->task_idx = 0;
++        }
++        changed = true;
++    }
+     portEXIT_CRITICAL(&s_task_lock);
+     if (changed) {
+         atomic_store(&handle->tasks_dirty, 1);
+@@ -702,4 +865,38 @@
+         return;
      }
      atomic_store(&handle->pending_hero_jump, 1);
- }
++}
 +
 +void app_hello_start_pomodoro(app_hello_handle_t handle, const char *assignment_id,
 +                              const char *title, int minutes)
@@ -450,7 +534,7 @@
 +    handle->pending_pomo_minutes = minutes;
 +    portEXIT_CRITICAL(&s_task_lock);
 +    atomic_store(&handle->pending_pomo_start, 1);
-+}
+ }
 +
 +bool app_hello_consume_local_task_complete(app_hello_handle_t handle,
 +                                           char *out_assignment_id, size_t out_size)

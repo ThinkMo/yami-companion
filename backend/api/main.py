@@ -358,7 +358,7 @@ def api_device_profile_sync(
             else:
                 tag = "今日作业"
             pending_labels.append(f"{subj} · {tag}")
-            task_ids.append(a.id if a.submission_mode != "none" else "")
+            task_ids.append(a.id)
             if len(pending_labels) >= 6:
                 break
 
@@ -375,9 +375,9 @@ def api_device_profile_sync(
         pending_labels.insert(0, f"{dictation.subject} · 语音听写")
         task_ids.insert(0, "")
     cnt = str(len(pending_labels))
-    t0 = pending_labels[0] if len(pending_labels) > 0 else "今日作业全完成！"
-    t1 = pending_labels[1] if len(pending_labels) > 1 else "语文 · 语音听写"
-    t2 = pending_labels[2] if len(pending_labels) > 2 else "英语 · 课文朗读"
+    t0 = pending_labels[0] if len(pending_labels) > 0 else ""
+    t1 = pending_labels[1] if len(pending_labels) > 1 else ""
+    t2 = pending_labels[2] if len(pending_labels) > 2 else ""
 
     # Mosaico embedded font-safe habitat names (all chars verified in ui/main.json obj[1] & obj[9])
     _MOSAICO_SAFE_HABITAT_CHARS = set("光园坪室小屋幻庄星暖木林梦温热草花阳雨馨 ")
