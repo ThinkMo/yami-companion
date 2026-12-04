@@ -107,7 +107,7 @@ else
     fi
   done
 fi
-export EXTRA_CFLAGS="-DYAMI_BACKEND_URL=\\\"${BACKEND_URL}\\\""
+export EXTRA_CFLAGS="-DYAMI_BACKEND_URL=\"${BACKEND_URL}\""
 
 echo "==> Building ESP-Mosaico Yami firmware..."
 idf.py build
