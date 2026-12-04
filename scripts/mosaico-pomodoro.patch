@@ -144,7 +144,20 @@
      int pending_count;
      char pet_name[24];
      char pet_coins[12];
-@@ -92,6 +109,16 @@
+@@ -70,12 +87,6 @@
+ 
+ static portMUX_TYPE s_task_lock = portMUX_INITIALIZER_UNLOCKED;
+ 
+-static const char *const TASK_TITLES[3] = {
+-    "数学 · 练习册",
+-    "语文 · 语音听写",
+-    "英语 · 课文朗读",
+-};
+-
+ static void remember_error(struct app_hello *s, esp_gsp_err_t err)
+ {
+     if (err != ESP_GSP_OK) {
+@@ -92,6 +103,16 @@
      remember_error(s, gsp_hello_pose_cheer_set_visible(s->ui, pose == 3));
  }
  
@@ -161,7 +174,7 @@
  static void render_ui(struct app_hello *s)
  {
      const char *stu_name = s->student_names[s->student == 0 ? 0 : 1];
-@@ -104,8 +131,7 @@
+@@ -104,8 +125,7 @@
          remember_error(s, gsp_hello_mode_tag_set_text(s->ui, "语音"));
          remember_error(s, gsp_hello_main_title_set_text(s->ui, "我在听，请说"));
          remember_error(s, gsp_hello_sub_line_set_text(s->ui, ""));
@@ -171,7 +184,7 @@
          return;
      }
      if (s->voice_state == YAMI_VOICE_THINKING) {
-@@ -115,8 +141,7 @@
+@@ -115,8 +135,7 @@
          remember_error(s, gsp_hello_mode_tag_set_text(s->ui, "语音"));
          remember_error(s, gsp_hello_main_title_set_text(s->ui, "芽米思考中"));
          remember_error(s, gsp_hello_sub_line_set_text(s->ui, ""));
@@ -181,7 +194,7 @@
          return;
      }
      if (s->voice_state == YAMI_VOICE_SPEAKING) {
-@@ -126,8 +151,7 @@
+@@ -126,8 +145,7 @@
          remember_error(s, gsp_hello_mode_tag_set_text(s->ui, "语音"));
          remember_error(s, gsp_hello_main_title_set_text(s->ui, "芽米回答中"));
          remember_error(s, gsp_hello_sub_line_set_text(s->ui, ""));
@@ -191,7 +204,7 @@
          return;
      }
  
-@@ -149,25 +173,50 @@
+@@ -149,25 +167,50 @@
          remember_error(s, gsp_hello_status_label_set_text(s->ui, "芽米学习伙伴"));
          remember_error(s, gsp_hello_main_title_set_text(s->ui, title));
          remember_error(s, gsp_hello_sub_line_set_text(s->ui, sub));
@@ -202,6 +215,8 @@
      }
      case YAMI_PAGE_TASKS: {
          set_pose(s, 0);
+-        char tsub[32];
+-        snprintf(tsub, sizeof(tsub), "第 %d / 3 项", s->task_idx + 1);
 +        if (s->task_count <= 0) {
 +            remember_error(s, gsp_hello_status_label_set_text(s->ui, "今日作业"));
 +            remember_error(s, gsp_hello_main_title_set_text(s->ui, "今日作业全完成！"));
@@ -212,8 +227,7 @@
 +        if (s->task_idx >= s->task_count) {
 +            s->task_idx = 0;
 +        }
-         char tsub[32];
--        snprintf(tsub, sizeof(tsub), "第 %d / 3 项", s->task_idx + 1);
++        char tsub[48];
 +        snprintf(tsub, sizeof(tsub), "第 %d / %d 项", s->task_idx + 1, s->task_count);
          remember_error(s, gsp_hello_status_label_set_text(s->ui, "今日作业"));
          char title[40];
@@ -247,7 +261,7 @@
          break;
      }
      case YAMI_PAGE_FOCUS:
-@@ -175,25 +224,31 @@
+@@ -175,25 +218,31 @@
              set_pose(s, 1);
              remember_error(s, gsp_hello_status_label_set_text(s->ui, "语音听写"));
              remember_error(s, gsp_hello_main_title_set_text(s->ui, "开始听写"));
@@ -290,7 +304,7 @@
          break;
      case YAMI_PAGE_HERO: {
          /* Full-screen 480x480 Polaroid Pet House UI: hide legacy labels and bottom hint buttons */
-@@ -201,8 +256,7 @@
+@@ -201,8 +250,7 @@
          remember_error(s, gsp_hello_mode_tag_set_text(s->ui, ""));
          remember_error(s, gsp_hello_main_title_set_text(s->ui, ""));
          remember_error(s, gsp_hello_sub_line_set_text(s->ui, ""));
@@ -300,7 +314,7 @@
          (void)esp_gsp_canvas_invalidate(s->ui, GSP_HELLO_BIND_TOWN_CANVAS);
          break;
      }
-@@ -212,8 +266,7 @@
+@@ -212,8 +260,7 @@
          remember_error(s, gsp_hello_mode_tag_set_text(s->ui, "配对"));
          remember_error(s, gsp_hello_main_title_set_text(s->ui, s->pair_code_buf));
          remember_error(s, gsp_hello_sub_line_set_text(s->ui, "家长端输入此配对码"));
@@ -310,7 +324,7 @@
          break;
      }
  }
-@@ -240,18 +293,28 @@
+@@ -240,18 +287,28 @@
          show_page(s, YAMI_PAGE_HERO);
          break;
      case YAMI_PAGE_TASKS:
@@ -341,7 +355,7 @@
      case YAMI_PAGE_PAIR:
          show_page(s, YAMI_PAGE_HOME);
          break;
-@@ -278,7 +341,9 @@
+@@ -278,7 +335,9 @@
      case YAMI_PAGE_CHEER:
          show_page(s, YAMI_PAGE_HERO);
          break;
@@ -351,7 +365,7 @@
          show_page(s, YAMI_PAGE_TASKS);
          break;
      case YAMI_PAGE_HERO:
-@@ -298,14 +363,49 @@
+@@ -298,14 +357,49 @@
          show_page(s, YAMI_PAGE_TASKS);
          break;
      case YAMI_PAGE_TASKS:
@@ -402,7 +416,7 @@
          break;
      case YAMI_PAGE_CHEER:
          show_page(s, YAMI_PAGE_HERO);
-@@ -383,6 +483,25 @@
+@@ -383,6 +477,25 @@
              render_ui(s);
          }
      }
@@ -428,7 +442,7 @@
      if (atomic_exchange(&s->pending_hero_jump, 0)) {
          s->breakthrough_ticks = 45;
          yami_pet_trigger_feed_anim(&s->pet);
-@@ -402,7 +521,37 @@
+@@ -402,7 +515,37 @@
          if ((s->anim_tick % 4) == 0) {
              yami_pet_tick(&s->pet);
              (void)esp_gsp_canvas_invalidate(s->ui, GSP_HELLO_BIND_TOWN_CANVAS);
@@ -466,7 +480,7 @@
      } else if (s->voice_state != YAMI_VOICE_IDLE) {
          const int phase = (int)(s->anim_tick % 32);
          const int tri = phase < 16 ? phase : (32 - phase);
-@@ -444,9 +593,11 @@
+@@ -444,9 +587,11 @@
      atomic_store(&s->local_feed_slot_pushed, -1);
      snprintf(s->student_names[0], sizeof(s->student_names[0]), "小禾");
      snprintf(s->student_names[1], sizeof(s->student_names[1]), "乐乐");
@@ -480,7 +494,7 @@
      }
      snprintf(s->pet_name, sizeof(s->pet_name), "暖暖");
      snprintf(s->pet_coins, sizeof(s->pet_coins), "45");
-@@ -588,14 +739,26 @@
+@@ -588,14 +733,26 @@
          changed = true;
      }
      portENTER_CRITICAL(&s_task_lock);
@@ -511,7 +525,7 @@
      portEXIT_CRITICAL(&s_task_lock);
      if (changed) {
          atomic_store(&handle->tasks_dirty, 1);
-@@ -702,4 +865,38 @@
+@@ -702,4 +859,38 @@
          return;
      }
      atomic_store(&handle->pending_hero_jump, 1);
