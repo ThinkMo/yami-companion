@@ -124,9 +124,18 @@ fi
 
 echo "==> Flashing to $SERIAL_PORT..."
 if [[ "$MONITOR" -eq 1 ]]; then
-  idf.py -p "$SERIAL_PORT" flash monitor
+  idf.py -p "$SERIAL_PORT" flash
+  if [[ -f build/ui_apps.bin ]]; then
+    echo "==> Flashing UI bundle (ui_apps.bin -> 0xf00000)..."
+    python -m esptool --chip esp32s31 -p "$SERIAL_PORT" -b 460800 --before default-reset --after hard-reset --no-stub write-flash --flash-mode dio --flash-size 16MB --flash-freq 80m 0xf00000 build/ui_apps.bin
+  fi
+  idf.py -p "$SERIAL_PORT" monitor
 else
   idf.py -p "$SERIAL_PORT" flash
+  if [[ -f build/ui_apps.bin ]]; then
+    echo "==> Flashing UI bundle (ui_apps.bin -> 0xf00000)..."
+    python -m esptool --chip esp32s31 -p "$SERIAL_PORT" -b 460800 --before default-reset --after hard-reset --no-stub write-flash --flash-mode dio --flash-size 16MB --flash-freq 80m 0xf00000 build/ui_apps.bin
+  fi
   echo ""
   echo "✅ Flash complete!"
   echo "Next: Power on Mosaico, read the 6-digit pairing code on screen, and bind it in Guardian Web -> 设置 -> Mosaico 设备绑定."
