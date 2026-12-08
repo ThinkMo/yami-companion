@@ -23,6 +23,10 @@ bool yami_nvs_save_last_played_reminder(const char *id);
 bool yami_nvs_load_backend_url(char *out, size_t out_cap);
 bool yami_nvs_save_backend_url(const char *url);
 
+bool yami_nvs_load_str(const char *key, char *out, size_t cap);
+bool yami_nvs_save_str(const char *key, const char *val);
+bool yami_nvs_erase_key(const char *key);
+
 #ifdef __cplusplus
 }
 #endif

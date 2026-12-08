@@ -19,3 +19,5 @@ dependencies:
   # The BSP display adapter uses headers deprecated by LVGL 9.6.
   lvgl/lvgl: "==9.5.0"
   espressif/esp-sr: "^2.4.7"
+  joltwallet/littlefs: "^1.14"
+  espressif/mdns: "^1.8"
