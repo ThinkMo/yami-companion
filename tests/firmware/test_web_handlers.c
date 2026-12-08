@@ -282,6 +282,12 @@ static void test_crud_and_backup_zero_secrets(void)
     assert(resp.status_code == 200);
     yami_web_response_free(&resp);
 
+    /* Non-numeric switch_slot must NOT switch slot to 0 */
+    const char *bad_sw = "{\"switch_slot\":\"bad\",\"name\":\"乐乐改\"}";
+    assert(yami_web_handle_api_request("POST", "/api/students", "8888", bad_sw, strlen(bad_sw), &resp) == ESP_OK);
+    assert(resp.status_code == 200);
+    yami_web_response_free(&resp);
+
     assert(yami_web_handle_api_request("GET", "/api/students", "8888", NULL, 0, &resp) == ESP_OK);
     assert(resp.status_code == 200);
     cJSON *stus = cJSON_Parse(resp.body);

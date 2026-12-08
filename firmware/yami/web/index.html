@@ -179,9 +179,9 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--pine2);b
       <h3>电子宠物状态</h3>
       <div id="pet-info"></div>
       <div class="row" style="margin-top:12px">
-        <button class="btn sm" onclick="petAction('feed',{slot:0})">喂主粮</button>
-        <button class="btn sm" onclick="petAction('feed',{slot:1})">喂加餐</button>
-        <button class="btn sm" onclick="petAction('feed',{slot:2})">喂大餐</button>
+        <button class="btn sm" id="btn-feed-0" onclick="petAction('feed',{slot:0})">日常小食 (10币)</button>
+        <button class="btn sm" id="btn-feed-1" onclick="petAction('feed',{slot:1})">豪华大餐 (20币)</button>
+        <button class="btn sm" id="btn-feed-2" onclick="petAction('feed',{slot:2})">彩虹曲奇 (15币)</button>
         <button class="btn sm sec" onclick="petAction('play',{})">陪玩 (+开心)</button>
         <button class="btn sm warn" onclick="petAction('upgrade',{})">升级小窝</button>
         <button class="btn sm danger" id="btn-recall" style="display:none" onclick="petAction('recall',{})">召回宠物 (100币)</button>
@@ -193,15 +193,15 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--pine2);b
         <div>
           <label>选择品种</label>
           <select id="pet-breed">
-            <option value="0">柯基犬 (Corgi)</option>
-            <option value="1">柴犬 (Shiba)</option>
-            <option value="2">哈士奇 (Husky)</option>
-            <option value="3">橘猫 (Orange Cat)</option>
-            <option value="4">布偶猫 (Ragdoll)</option>
-            <option value="5">暹罗猫 (Siamese)</option>
-            <option value="6">垂耳兔 (Lop Rabbit)</option>
-            <option value="7">安哥拉兔 (Angora)</option>
-            <option value="8">斑点兔 (Spotted Rabbit)</option>
+            <option value="0">星云小龙 (nebula_dragon)</option>
+            <option value="1">棉花糖云 (cloud_puff)</option>
+            <option value="2">麻薯灵狐 (mochi_fox)</option>
+            <option value="3">泡芙水豚 (capybara)</option>
+            <option value="4">宇航企鹅 (astro_penguin)</option>
+            <option value="5">呆萌恐龙 (chibi_rex)</option>
+            <option value="6">雷电机甲 (volt_robo)</option>
+            <option value="7">极光星龙 (aurora_dragon)</option>
+            <option value="8">樱花灵狐 (sakura_fox)</option>
           </select>
         </div>
         <div><label>宠物昵称</label><input id="pet-nick" placeholder="例如：糯米"></div>
@@ -442,7 +442,7 @@ async function addAssignment() {
 
 async function completeAssignment(id) {
   const r = await api(`/api/assignments/${encodeURIComponent(id)}/complete`, { method:"POST", body:"{}" });
-  toast(r.reply || "作业已完成");
+  toast(r.message || r.reply || "作业已完成");
   await refreshAll();
 }
 
@@ -484,7 +484,7 @@ async function startDictation() {
       words
     })
   });
-  toast(r.reply || "听写已开始");
+  toast(r.message || r.reply || "听写已开始");
   await loadDictationsAndRoutines();
 }
 
@@ -493,7 +493,7 @@ async function ctrlDictation(cmd) {
     method:"POST",
     body: JSON.stringify({ action: cmd === "complete" ? "complete" : "control", command: cmd })
   });
-  toast(r.reply || "已执行");
+  toast(r.message || r.reply || "已执行");
   await refreshAll();
 }
 
@@ -520,9 +520,15 @@ async function deleteRoutine(id) {
 async function loadPet() {
   const p = await api("/api/pet");
   $("btn-recall").style.display = p.is_runaway ? "inline-flex" : "none";
+  if (Array.isArray(p.foods)) {
+    p.foods.forEach(f => {
+      const btn = $("btn-feed-" + f.slot);
+      if (btn) btn.textContent = `${f.label || f.key} (${f.cost}币)`;
+    });
+  }
   $("pet-info").innerHTML = `
     <div class="row" style="justify-content:space-between">
-      <div><strong>${esc(p.pet_name)}</strong> <span class="pill">${esc(p.breed)} · Lv.${p.level||1}</span></div>
+      <div><strong>${esc(p.pet_name)}</strong> <span class="pill">${esc(p.breed_cn || p.breed)} · Lv.${p.level||1}</span></div>
       <div><strong>💰 ${p.coins||0} 宠粮币</strong> · 小窝 Lv.${p.habitat_lv||1}</div>
     </div>
     ${p.is_runaway ? '<div style="color:var(--red);font-weight:700;margin-top:6px">⚠️ 宠物离家出走了，请花费 100 宠粮币召回！</div>' : ''}
@@ -537,7 +543,7 @@ async function loadPet() {
 
 async function petAction(action, extra) {
   const r = await api("/api/pet", { method:"POST", body: JSON.stringify(Object.assign({ action }, extra)) });
-  toast(r.reply || "已完成互动");
+  toast(r.message || r.reply || "已完成互动");
   await refreshAll();
 }
 

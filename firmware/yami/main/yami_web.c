@@ -585,11 +585,12 @@ esp_err_t yami_web_handle_students(const char *method, const char *body, size_t 
         const cJSON *type = cJSON_GetObjectItemCaseSensitive(in, "type");
         const char *kind = cJSON_IsString(type) ? type->valuestring :
                            (cJSON_IsString(act) ? act->valuestring : NULL);
+        const cJSON *sw_item = cJSON_GetObjectItemCaseSensitive(in, "switch_slot");
         if (kind && (strcmp(kind, "switch") == 0 || strcmp(kind, "switch_student") == 0)) {
             cJSON_DeleteItemFromObjectCaseSensitive(in, "type");
             cJSON_AddStringToObject(in, "type", "switch_student");
-        } else if (cJSON_GetObjectItemCaseSensitive(in, "switch_slot") != NULL) {
-            int sw = cJSON_GetObjectItemCaseSensitive(in, "switch_slot")->valueint;
+        } else if (cJSON_IsNumber(sw_item)) {
+            int sw = sw_item->valueint;
             cJSON_DeleteItemFromObjectCaseSensitive(in, "type");
             cJSON_AddStringToObject(in, "type", "switch_student");
             cJSON_AddNumberToObject(in, "slot", sw);
@@ -1065,6 +1066,7 @@ static esp_err_t api_httpd_handler(httpd_req_t *req)
     }
 
     if (req->content_len > YAMI_WEB_MAX_REQ_BODY) {
+        httpd_resp_set_hdr(req, "Connection", "close");
         yami_web_response_t err_resp = {0};
         if (web_set_error_resp(&err_resp, 413, "payload_too_large", "请求体过大") == ESP_OK) {
             httpd_resp_set_status(req, http_status_str(413));
@@ -1094,16 +1096,18 @@ static esp_err_t api_httpd_handler(httpd_req_t *req)
             return ESP_ERR_NO_MEM;
         }
         size_t total = 0U;
+        int timeouts = 0;
         while (total < (size_t)req->content_len) {
             int r = httpd_req_recv(req, body + total, (size_t)req->content_len - total);
             if (r <= 0) {
-                if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+                if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts <= 5) {
                     continue;
                 }
                 free(body);
                 httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Incomplete body");
                 return ESP_FAIL;
             }
+            timeouts = 0;
             total += (size_t)r;
         }
         body[total] = '\0';

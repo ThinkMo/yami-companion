@@ -69,3 +69,12 @@ def test_source_html_contains_required_ui_sections():
         "/api/test",
     ):
         assert endpoint in raw, f"Missing endpoint reference in index.html: {endpoint}"
+
+    # Verify breed catalog & message contract parity with yami_local_engine.c / yami_web.c
+    assert "星云小龙" in raw
+    assert "樱花灵狐" in raw
+    assert "柯基犬" not in raw
+    assert "垂耳兔" not in raw
+    assert "r.message" in raw
+    assert "p.breed_cn || p.breed" in raw
+    assert "p.foods" in raw
