@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+#ifdef YAMI_HOST_TEST
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "yami_audio.h"
 
 #include <math.h>
@@ -7,8 +11,15 @@
 #include <string.h>
 #include <strings.h>
 
+#include "yami_cloud_ai.h"
+#include "yami_cloud_tc3.h"
+#include "yami_config.h"
+
+#ifdef YAMI_HOST_TEST
+#include <pthread.h>
+#include <time.h>
+#else
 #include "bsp/esp_mosaico.h"
-#include "cJSON.h"
 #include "esp_afe_config.h"
 #include "esp_afe_sr_iface.h"
 #include "esp_afe_sr_models.h"
@@ -27,20 +38,11 @@
 #include "yami_camera.h"
 #include "yami_net.h"
 #include "yami_nvs.h"
-#include "yami_ws.h"
+#endif
 
-static void set_device_headers(esp_http_client_handle_t client)
-{
-    char uid[32] = {0};
-    char token[96] = {0};
-    yami_nvs_get_hardware_uid(uid, sizeof(uid));
-    esp_http_client_set_header(client, "X-Hardware-Uid", uid);
-    if (yami_nvs_load_device_token(token, sizeof(token))) {
-        esp_http_client_set_header(client, "X-Device-Token", token);
-    }
-}
-
+#ifndef YAMI_HOST_TEST
 static const char *TAG = "yami_audio";
+#endif
 
 #define YAMI_SAMPLE_RATE        16000
 #define YAMI_MAX_RECORD_SECONDS 8
@@ -60,6 +62,7 @@ typedef enum {
     YAMI_TURN_SPEAKING = 3,
 } yami_turn_phase_t;
 
+#ifndef YAMI_HOST_TEST
 typedef struct {
     uint8_t *buf;
     size_t cap;
@@ -75,10 +78,44 @@ typedef struct {
 } yami_camera_request_t;
 
 static QueueHandle_t s_camera_requests;
+static portMUX_TYPE s_audio_spin = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_speak_init_spin = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_speak_mux = NULL;
+#else
+static pthread_mutex_t s_audio_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t s_speak_mutex = PTHREAD_MUTEX_INITIALIZER;
+static yami_audio_host_spk_fn s_host_spk_fn = NULL;
+static void *s_host_spk_ctx = NULL;
+static yami_audio_host_tone_fn s_host_tone_fn = NULL;
+static void *s_host_tone_ctx = NULL;
+static yami_audio_host_state_fn s_host_state_fn = NULL;
+static void *s_host_state_ctx = NULL;
+
+void yami_audio_host_set_spk_mock(yami_audio_host_spk_fn fn, void *ctx)
+{
+    s_host_spk_fn = fn;
+    s_host_spk_ctx = ctx;
+}
+
+void yami_audio_host_set_tone_mock(yami_audio_host_tone_fn fn, void *ctx)
+{
+    s_host_tone_fn = fn;
+    s_host_tone_ctx = ctx;
+}
+
+void yami_audio_host_set_state_mock(yami_audio_host_state_fn fn, void *ctx)
+{
+    s_host_state_fn = fn;
+    s_host_state_ctx = ctx;
+}
+#endif
 
 static struct {
     app_hello_handle_t controller;
     char backend_url[128];
+    const yami_voice_engine_t *engine;
+    bool allow_writes;
+#ifndef YAMI_HOST_TEST
     esp_codec_dev_handle_t spk;
     esp_codec_dev_handle_t mic;
     SemaphoreHandle_t interact_ready_sem;
@@ -90,7 +127,7 @@ static struct {
 
     yami_rb_t ref_rb; /* Playback reference PCM -> AFE channel R for Full-Duplex AEC */
     yami_rb_t up_rb;  /* AFE-denoised PCM -> WebSocket uplink task */
-
+#endif
     volatile yami_turn_phase_t phase;
     volatile bool busy;
     volatile bool ptt_held;
@@ -103,9 +140,430 @@ static struct {
     volatile bool vision_is_submission;
     volatile bool desk_check_trigger;
     int volume_idx;
-} s_audio;
+} s_audio = {
+    .engine = NULL,
+    .allow_writes = true,
+    .phase = YAMI_TURN_IDLE,
+};
 
+#ifndef YAMI_HOST_TEST
 static const int k_volume_steps[4] = {60, 82, 95, 45};
+#endif
+
+static void audio_lock(void)
+{
+#ifdef YAMI_HOST_TEST
+    pthread_mutex_lock(&s_audio_mutex);
+#else
+    taskENTER_CRITICAL(&s_audio_spin);
+#endif
+}
+
+static void audio_unlock(void)
+{
+#ifdef YAMI_HOST_TEST
+    pthread_mutex_unlock(&s_audio_mutex);
+#else
+    taskEXIT_CRITICAL(&s_audio_spin);
+#endif
+}
+
+static void audio_sleep_ms(int ms)
+{
+    if (ms <= 0) {
+        return;
+    }
+#ifdef YAMI_HOST_TEST
+    struct timespec ts = {
+        .tv_sec = ms / 1000,
+        .tv_nsec = (long)(ms % 1000) * 1000000L,
+    };
+    nanosleep(&ts, NULL);
+#else
+    vTaskDelay(pdMS_TO_TICKS(ms));
+#endif
+}
+
+static void audio_speak_lock(void)
+{
+#ifdef YAMI_HOST_TEST
+    pthread_mutex_lock(&s_speak_mutex);
+#else
+    if (!s_speak_mux) {
+        SemaphoreHandle_t m = xSemaphoreCreateMutex();
+        taskENTER_CRITICAL(&s_speak_init_spin);
+        if (!s_speak_mux) {
+            s_speak_mux = m;
+            m = NULL;
+        }
+        taskEXIT_CRITICAL(&s_speak_init_spin);
+        if (m) {
+            vSemaphoreDelete(m);
+        }
+    }
+    if (s_speak_mux) {
+        xSemaphoreTake(s_speak_mux, portMAX_DELAY);
+    }
+#endif
+}
+
+static void audio_speak_unlock(void)
+{
+#ifdef YAMI_HOST_TEST
+    pthread_mutex_unlock(&s_speak_mutex);
+#else
+    if (s_speak_mux) {
+        xSemaphoreGive(s_speak_mux);
+    }
+#endif
+}
+
+static void audio_get_engine_snapshot(const yami_voice_engine_t **out_eng, bool *out_allow_writes)
+{
+    audio_lock();
+    if (!s_audio.engine) {
+        s_audio.engine = yami_voice_engine_server();
+        s_audio.allow_writes = true;
+    }
+    if (out_eng) {
+        *out_eng = s_audio.engine;
+    }
+    if (out_allow_writes) {
+        *out_allow_writes = s_audio.allow_writes;
+    }
+    audio_unlock();
+}
+
+static void audio_set_ui_voice_state(int state)
+{
+#ifdef YAMI_HOST_TEST
+    if (s_host_state_fn) {
+        s_host_state_fn(state, s_host_state_ctx);
+    }
+#else
+    app_hello_set_voice_state(s_audio.controller, (yami_voice_state_t)state);
+#endif
+}
+
+static bool spk_write_with_ref(const void *pcm, size_t bytes);
+static void play_tone_hz(float freq_hz, int duration_ms, int16_t amplitude);
+
+static void play_error_cue(yami_voice_err_reason_t reason)
+{
+    switch (reason) {
+    case YAMI_ERR_MISSING_KEY:
+        /* Two-note descending "config needed" chime */
+        play_tone_hz(523.25f, 110, 6200);
+        play_tone_hz(349.23f, 180, 6200);
+        break;
+    case YAMI_ERR_TIME_UNSYNCED:
+        /* Double-pulse "clock syncing" cue */
+        play_tone_hz(440.00f, 80, 5600);
+        audio_sleep_ms(70);
+        play_tone_hz(440.00f, 80, 5600);
+        break;
+    case YAMI_ERR_AUTH_QUOTA:
+        /* Three-note descending "key/quota alert" triad */
+        play_tone_hz(659.25f, 90, 6500);
+        play_tone_hz(493.88f, 90, 6500);
+        play_tone_hz(329.63f, 180, 6500);
+        break;
+    case YAMI_ERR_NETWORK:
+    case YAMI_ERR_UNSUPPORTED:
+    case YAMI_ERR_INTERNAL:
+    case YAMI_ERR_NONE:
+    default:
+        play_tone_hz(330.00f, 180, 6500);
+        break;
+    }
+}
+
+static bool speak_write_pcm_cb(const void *pcm, size_t len, void *ctx)
+{
+    (void)ctx;
+    return spk_write_with_ref(pcm, len);
+}
+
+static bool speak_is_cancelled_cb(void *ctx)
+{
+    (void)ctx;
+    return s_audio.barge_in;
+}
+
+/* ---------------- Public Cross-Platform Engine & TTS APIs ---------------- */
+
+void yami_audio_set_engine(const yami_voice_engine_t *engine, bool allow_writes)
+{
+    audio_lock();
+    s_audio.engine = engine ? engine : yami_voice_engine_server();
+    s_audio.allow_writes = allow_writes;
+    audio_unlock();
+}
+
+bool yami_audio_wait_idle(int timeout_ms)
+{
+    int elapsed = 0;
+    for (;;) {
+        audio_lock();
+        bool idle = (!s_audio.busy && s_audio.phase == YAMI_TURN_IDLE);
+        audio_unlock();
+        if (idle) {
+            return true;
+        }
+        if (timeout_ms == 0 || (timeout_ms > 0 && elapsed >= timeout_ms)) {
+            return false;
+        }
+        audio_sleep_ms(20);
+        elapsed += 20;
+    }
+}
+
+esp_err_t yami_audio_speak_text(const char *text)
+{
+    if (!text || text[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    audio_speak_lock();
+
+    bool acquired_slot = false;
+    int waited_ms = 0;
+    for (;;) {
+        audio_lock();
+        if (!s_audio.busy && s_audio.phase == YAMI_TURN_IDLE &&
+            !s_audio.ptt_held && !s_audio.ptt_trigger) {
+            s_audio.busy = true;
+            s_audio.barge_in = false;
+            s_audio.phase = YAMI_TURN_SPEAKING;
+            acquired_slot = true;
+        }
+        audio_unlock();
+        if (acquired_slot || waited_ms >= 5000) {
+            break;
+        }
+        audio_sleep_ms(20);
+        waited_ms += 20;
+    }
+    if (!acquired_slot) {
+        audio_speak_unlock();
+        return ESP_ERR_TIMEOUT;
+    }
+
+#ifndef YAMI_HOST_TEST
+    if (!s_audio.spk) {
+        audio_lock();
+        s_audio.phase = YAMI_TURN_IDLE;
+        s_audio.busy = false;
+        audio_unlock();
+        audio_speak_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+#endif
+
+#ifdef YAMI_HOST_TEST
+    yami_config_t *cfg = (yami_config_t *)calloc(1U, sizeof(*cfg));
+#else
+    yami_config_t *cfg = (yami_config_t *)heap_caps_calloc(1U, sizeof(*cfg), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!cfg) {
+        cfg = (yami_config_t *)calloc(1U, sizeof(*cfg));
+    }
+#endif
+    if (!cfg) {
+        audio_lock();
+        s_audio.phase = YAMI_TURN_IDLE;
+        s_audio.busy = false;
+        audio_unlock();
+        audio_speak_unlock();
+        return ESP_ERR_NO_MEM;
+    }
+
+    const yami_config_t *pcfg = yami_voice_engine_pipeline_get_config();
+    if (pcfg) {
+        *cfg = *pcfg;
+    } else {
+#ifndef YAMI_HOST_TEST
+        yami_config_load(cfg, s_audio.backend_url);
+#endif
+    }
+
+    if (!cfg->tc_secret_id[0] || !cfg->tc_secret_key[0]) {
+        play_error_cue(YAMI_ERR_MISSING_KEY);
+        audio_lock();
+        s_audio.phase = YAMI_TURN_IDLE;
+        s_audio.busy = false;
+        s_audio.barge_in = false;
+        audio_unlock();
+        audio_set_ui_voice_state(YAMI_VE_STATE_ERROR);
+        free(cfg);
+        audio_speak_unlock();
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (!yami_time_is_synced()) {
+        play_error_cue(YAMI_ERR_TIME_UNSYNCED);
+        audio_lock();
+        s_audio.phase = YAMI_TURN_IDLE;
+        s_audio.busy = false;
+        s_audio.barge_in = false;
+        audio_unlock();
+        audio_set_ui_voice_state(YAMI_VE_STATE_ERROR);
+        free(cfg);
+        audio_speak_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    audio_set_ui_voice_state(YAMI_VE_STATE_SPEAKING);
+
+    if (!yami_cloud_ai_lock(15000)) {
+        audio_lock();
+        s_audio.phase = YAMI_TURN_IDLE;
+        s_audio.busy = false;
+        s_audio.barge_in = false;
+        audio_unlock();
+        audio_set_ui_voice_state(YAMI_VE_STATE_IDLE);
+        free(cfg);
+        audio_speak_unlock();
+        return ESP_ERR_TIMEOUT;
+    }
+
+    int http_status = 0;
+    esp_err_t err = yami_tc_tts_play(
+        cfg, text, speak_write_pcm_cb, speak_is_cancelled_cb, NULL, &http_status
+    );
+    yami_cloud_ai_unlock();
+
+    const bool cancelled = s_audio.barge_in;
+    if (err != ESP_OK && !cancelled) {
+        yami_voice_err_reason_t reason =
+            (http_status == 401 || http_status == 403 || http_status == 429)
+                ? YAMI_ERR_AUTH_QUOTA
+                : ((err == ESP_ERR_INVALID_STATE) ? YAMI_ERR_TIME_UNSYNCED : YAMI_ERR_NETWORK);
+#ifndef YAMI_HOST_TEST
+        ESP_LOGW(TAG, "speak_text TTS failed (err=0x%x, http=%d, reason=%d)", err, http_status, (int)reason);
+#endif
+        play_error_cue(reason);
+        audio_lock();
+        s_audio.phase = YAMI_TURN_IDLE;
+        s_audio.busy = false;
+        s_audio.barge_in = false;
+        audio_unlock();
+        audio_set_ui_voice_state(YAMI_VE_STATE_ERROR);
+    } else {
+        audio_lock();
+        s_audio.phase = YAMI_TURN_IDLE;
+        s_audio.busy = false;
+        s_audio.barge_in = false;
+        if (s_audio.ptt_held) {
+            s_audio.ptt_trigger = true;
+        }
+        audio_unlock();
+        audio_set_ui_voice_state(YAMI_VE_STATE_IDLE);
+    }
+
+    free(cfg);
+    audio_speak_unlock();
+    return cancelled ? ESP_OK : err;
+}
+
+void yami_audio_trigger_voice_turn(void)
+{
+    s_audio.ptt_trigger = true;
+}
+
+void yami_audio_trigger_vision_turn(bool is_submission)
+{
+    if (!s_audio.busy) {
+        s_audio.vision_is_submission = is_submission;
+        s_audio.vision_trigger = true;
+    }
+}
+
+void yami_audio_trigger_desk_check(void)
+{
+    if (!s_audio.busy) {
+        s_audio.desk_check_trigger = true;
+    }
+}
+
+void yami_audio_set_ptt_held(bool held)
+{
+    s_audio.ptt_held = held;
+}
+
+bool yami_audio_is_busy(void)
+{
+    return s_audio.busy;
+}
+
+#ifdef YAMI_HOST_TEST
+
+static bool spk_write_with_ref(const void *pcm, size_t bytes)
+{
+    if (!pcm || bytes == 0U) {
+        return false;
+    }
+    if (s_host_spk_fn) {
+        return s_host_spk_fn(pcm, bytes, s_host_spk_ctx);
+    }
+    return true;
+}
+
+static void play_tone_hz(float freq_hz, int duration_ms, int16_t amplitude)
+{
+    if (s_host_tone_fn) {
+        s_host_tone_fn(freq_hz, duration_ms, amplitude, s_host_tone_ctx);
+    }
+}
+
+esp_err_t yami_audio_start(app_hello_handle_t controller, const char *backend_base_url)
+{
+    s_audio.controller = controller;
+    if (backend_base_url) {
+        snprintf(s_audio.backend_url, sizeof(s_audio.backend_url), "%s", backend_base_url);
+        yami_voice_engine_server_set_backend_url(s_audio.backend_url);
+    }
+    audio_lock();
+    if (!s_audio.engine) {
+        s_audio.engine = yami_voice_engine_server();
+        s_audio.allow_writes = true;
+    }
+    audio_unlock();
+    return ESP_OK;
+}
+
+bool yami_audio_queue_camera_capture(const char *request_id, int student_slot)
+{
+    (void)request_id;
+    (void)student_slot;
+    return false;
+}
+
+void yami_audio_notify_interact_ready(void)
+{
+}
+
+int yami_audio_cycle_volume(void)
+{
+    return 82;
+}
+
+void yami_audio_host_get_engine(const yami_voice_engine_t **out_eng, bool *out_allow_writes)
+{
+    audio_get_engine_snapshot(out_eng, out_allow_writes);
+}
+
+#else /* !YAMI_HOST_TEST */
+
+static void set_device_headers(esp_http_client_handle_t client)
+{
+    char uid[32] = {0};
+    char token[96] = {0};
+    yami_nvs_get_hardware_uid(uid, sizeof(uid));
+    esp_http_client_set_header(client, "X-Hardware-Uid", uid);
+    if (yami_nvs_load_device_token(token, sizeof(token))) {
+        esp_http_client_set_header(client, "X-Device-Token", token);
+    }
+}
 
 /* ---------------- RingBuffer helpers ---------------- */
 
@@ -281,18 +739,25 @@ static void direct_wakenet_task(void *arg)
 
         if (s_audio.phase == YAMI_TURN_IDLE) {
             if (wn_hit || ptt_hit) {
-                s_audio.ptt_trigger = false;
-                s_audio.turn_from_ptt = ptt_hit;
-                s_audio.barge_in = false;
-                s_audio.turn_eof = false;
-                s_audio.busy = true;
-                rb_reset(&s_audio.up_rb);
-                elapsed_ms = 0;
-                silence_ms = 0;
-                heard_speech = false;
-                s_audio.phase = YAMI_TURN_RECORDING;
-                ESP_LOGI(TAG, "Voice turn started (%s)", wn_hit ? "Direct-WakeNet9" : "PTT");
-                xSemaphoreGive(s_audio.turn_start_sem);
+                audio_lock();
+                const bool started = (s_audio.phase == YAMI_TURN_IDLE && !s_audio.busy);
+                if (started) {
+                    s_audio.ptt_trigger = false;
+                    s_audio.turn_from_ptt = ptt_hit;
+                    s_audio.barge_in = false;
+                    s_audio.turn_eof = false;
+                    s_audio.busy = true;
+                    s_audio.phase = YAMI_TURN_RECORDING;
+                }
+                audio_unlock();
+                if (started) {
+                    rb_reset(&s_audio.up_rb);
+                    elapsed_ms = 0;
+                    silence_ms = 0;
+                    heard_speech = false;
+                    ESP_LOGI(TAG, "Voice turn started (%s)", wn_hit ? "Direct-WakeNet9" : "PTT");
+                    xSemaphoreGive(s_audio.turn_start_sem);
+                }
             }
             vTaskDelay(1);
             continue;
@@ -343,9 +808,9 @@ static void direct_wakenet_task(void *arg)
     }
 }
 
-/* ---------------- Core 0 Task: AFE Feed (Mic + Playback Reference) ---------------- */
+/* ---------------- Core 0/1 Optional AFE Tasks (Preserved for AFE mode) ---------------- */
 
-static void afe_feed_task(void *arg)
+__attribute__((unused)) static void afe_feed_task(void *arg)
 {
     (void)arg;
     const esp_afe_sr_iface_t *afe = s_audio.afe_handle;
@@ -361,6 +826,9 @@ static void afe_feed_task(void *arg)
     int16_t *interleaved = heap_caps_malloc(feed_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!mic_buf || !ref_buf || !interleaved) {
         ESP_LOGE(TAG, "afe_feed_task OOM");
+        free(mic_buf);
+        free(ref_buf);
+        free(interleaved);
         vTaskDelete(NULL);
         return;
     }
@@ -379,7 +847,6 @@ static void afe_feed_task(void *arg)
             if (got_ref < mic_bytes) {
                 memset(((uint8_t *)ref_buf) + got_ref, 0, mic_bytes - got_ref);
             }
-            /* Interleave M (channel 0) + R (channel 1) for Full-Duplex AEC */
             for (int i = 0; i < feed_chunksize; i++) {
                 interleaved[i * feed_nch + 0] = mic_buf[i];
                 interleaved[i * feed_nch + 1] = ref_buf[i];
@@ -395,9 +862,7 @@ static void afe_feed_task(void *arg)
     }
 }
 
-/* ---------------- Core 1 Task: AFE Fetch (WakeNet + VAD + Full-Duplex Barge-In) ---------------- */
-
-static void afe_fetch_task(void *arg)
+__attribute__((unused)) static void afe_fetch_task(void *arg)
 {
     (void)arg;
     const esp_afe_sr_iface_t *afe = s_audio.afe_handle;
@@ -417,32 +882,35 @@ static void afe_fetch_task(void *arg)
                                  ? (res->data_size * 1000) / (YAMI_SAMPLE_RATE * 2)
                                  : 32;
 
-        /* 1. Check Right-Key PTT trigger or WakeNet detection */
         const bool wn_hit = (res && res->ret_value != ESP_FAIL && res->wakeup_state == WAKENET_DETECTED);
         const bool ptt_hit = s_audio.ptt_trigger;
 
         if (s_audio.phase == YAMI_TURN_IDLE) {
             if (wn_hit || ptt_hit) {
-                s_audio.ptt_trigger = false;
-                s_audio.turn_from_ptt = ptt_hit;
-                s_audio.barge_in = false;
-                s_audio.turn_eof = false;
-                s_audio.busy = true;
-                rb_reset(&s_audio.up_rb);
-                elapsed_ms = 0;
-                silence_ms = 0;
-                heard_speech = false;
-                cache_pushed = false;
-                s_audio.phase = YAMI_TURN_RECORDING;
-                ESP_LOGI(TAG, "Voice turn started (%s)", wn_hit ? "WakeNet9-AFE" : "PTT");
-                xSemaphoreGive(s_audio.turn_start_sem);
+                audio_lock();
+                const bool started = (s_audio.phase == YAMI_TURN_IDLE && !s_audio.busy);
+                if (started) {
+                    s_audio.ptt_trigger = false;
+                    s_audio.turn_from_ptt = ptt_hit;
+                    s_audio.barge_in = false;
+                    s_audio.turn_eof = false;
+                    s_audio.busy = true;
+                    s_audio.phase = YAMI_TURN_RECORDING;
+                }
+                audio_unlock();
+                if (started) {
+                    rb_reset(&s_audio.up_rb);
+                    elapsed_ms = 0;
+                    silence_ms = 0;
+                    heard_speech = false;
+                    cache_pushed = false;
+                    ESP_LOGI(TAG, "Voice turn started (%s)", wn_hit ? "WakeNet9-AFE" : "PTT");
+                    xSemaphoreGive(s_audio.turn_start_sem);
+                }
             }
             continue;
         }
 
-        /* 2. Full-Duplex Barge-In while THINKING or SPEAKING!
-         *    Because AFE runs AEC on Core 1 continuously, WakeNet9 detects the child's
-         *    voice even while the speaker is actively playing TTS audio. */
         if (s_audio.phase == YAMI_TURN_THINKING || s_audio.phase == YAMI_TURN_SPEAKING) {
             if (wn_hit || ptt_hit || (!s_audio.turn_from_ptt && s_audio.ptt_held)) {
                 ESP_LOGI(TAG, "Full-duplex Barge-In (%s) -> cancelling playback & re-entering listen!",
@@ -459,7 +927,6 @@ static void afe_fetch_task(void *arg)
             continue;
         }
 
-        /* 3. RECORDING state: stream AFE-denoised PCM (plus vad_cache) into up_rb */
         if (s_audio.phase == YAMI_TURN_RECORDING && res && res->ret_value != ESP_FAIL) {
             if (!cache_pushed && res->vad_cache && res->vad_cache_size > 0) {
                 (void)rb_push(&s_audio.up_rb, (const uint8_t *)res->vad_cache, (size_t)res->vad_cache_size);
@@ -486,7 +953,7 @@ static void afe_fetch_task(void *arg)
                 ESP_LOGI(TAG, "Recording finished: %dms (heard=%d, silence=%dms, timeout=%d)",
                          elapsed_ms, (int)heard_speech, silence_ms, (int)no_speech_timeout);
                 if (no_speech_timeout) {
-                    s_audio.barge_in = true; /* Cancel empty wake cleanly */
+                    s_audio.barge_in = true;
                 }
                 s_audio.turn_eof = true;
                 s_audio.phase = YAMI_TURN_THINKING;
@@ -495,111 +962,79 @@ static void afe_fetch_task(void *arg)
     }
 }
 
-/* ---------------- Core 0 Task: Full-Duplex WebSocket Voice + Vision ---------------- */
+/* ---------------- Voice Sink & Server Tool Callbacks ---------------- */
 
-static esp_err_t voice_response_header(esp_http_client_event_t *event)
+static bool audio_sink_write_pcm(const void *pcm, size_t len, void *ctx)
 {
-    if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
-        strcasecmp(event->header_key, "X-Yami-Audio-Source") == 0) {
-        *(bool *)event->user_data = strcmp(event->header_value, "local_chime") != 0;
-    }
-    return ESP_OK;
+    (void)ctx;
+    return spk_write_with_ref(pcm, len);
 }
 
-static bool run_http_fallback_turn(const uint8_t *rec_buf, size_t captured)
+static bool audio_sink_is_cancelled(void *ctx)
 {
-    char url[192];
-    snprintf(url, sizeof(url), "%s/v1/voice/audio-turn", s_audio.backend_url);
-    bool speech_available = true;
-    bool played = false;
-    esp_http_client_config_t cfg = {
-        .disable_auto_redirect = true,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .url = url,
-        .method = HTTP_METHOD_POST,
-        .timeout_ms = 25000,
-        .event_handler = voice_response_header,
-        .user_data = &speech_available,
-    };
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (!client) {
-        return false;
-    }
-    esp_http_client_set_header(client, "Content-Type", "audio/pcm");
-    set_device_headers(client);
+    (void)ctx;
+    return s_audio.barge_in;
+}
 
-    esp_err_t err = esp_http_client_open(client, (int)captured);
-    if (err == ESP_OK) {
-        size_t sent = 0;
-        while (sent < captured) {
-            size_t step = (captured - sent > 4096) ? 4096 : (captured - sent);
-            int w = esp_http_client_write(client, (const char *)(rec_buf + sent), (int)step);
-            if (w <= 0) {
-                err = ESP_FAIL;
-                break;
-            }
-            sent += (size_t)w;
-        }
+static void audio_sink_set_voice_state(int state, void *ctx)
+{
+    (void)ctx;
+    if (state == YAMI_VE_STATE_SPEAKING) {
+        s_audio.phase = YAMI_TURN_SPEAKING;
+    } else if (state == YAMI_VE_STATE_THINKING) {
+        s_audio.phase = YAMI_TURN_THINKING;
+    } else if (state == YAMI_VE_STATE_LISTENING) {
+        s_audio.phase = YAMI_TURN_RECORDING;
+    } else if (state == YAMI_VE_STATE_IDLE) {
+        s_audio.phase = YAMI_TURN_IDLE;
     }
-    if (err == ESP_OK) {
-        (void)esp_http_client_fetch_headers(client);
-        if (esp_http_client_get_status_code(client) == 200 && speech_available) {
-            uint8_t pcm[2048];
-            size_t pending = 0;
-            bool speaking = false;
-            while (!s_audio.barge_in) {
-                const int count = esp_http_client_read(client, (char *)pcm + pending, (int)(sizeof(pcm) - pending));
-                if (count <= 0) {
-                    played = count == 0 && speaking && pending == 0 && esp_http_client_is_complete_data_received(client);
-                    break;
-                }
-                const size_t bytes = pending + (size_t)count;
-                const size_t aligned = bytes & ~(size_t)1;
-                if (aligned && !speaking) {
-                    s_audio.phase = YAMI_TURN_SPEAKING;
-                    app_hello_set_voice_state(s_audio.controller, YAMI_VOICE_SPEAKING);
-                    speaking = true;
-                }
-                if (aligned && !spk_write_with_ref(pcm, aligned)) {
-                    break;
-                }
-                pending = bytes - aligned;
-                if (pending) {
-                    pcm[0] = pcm[aligned];
-                }
-            }
-        }
-    }
-    esp_http_client_close(client);
-    esp_http_client_cleanup(client);
-    return played;
+    app_hello_set_voice_state(s_audio.controller, (yami_voice_state_t)state);
 }
 
 static void upload_camera_tool_photo(const char *req_id);
 
-static void run_full_duplex_ws_turn(uint8_t *backup_buf)
+static void on_server_capture_photo(const char *req_id, void *ctx)
 {
+    (void)ctx;
+    upload_camera_tool_photo(req_id);
+}
+
+static void on_server_pomodoro(const char *asg_id, const char *title, int minutes, void *ctx)
+{
+    (void)ctx;
+    app_hello_start_pomodoro(s_audio.controller, asg_id, title, minutes);
+}
+
+/* ---------------- Pluggable Voice & Vision Turn Dispatch ---------------- */
+
+static void run_voice_turn(uint8_t *backup_buf)
+{
+    const yami_voice_engine_t *eng = NULL;
+    bool allow_writes = true;
+    audio_get_engine_snapshot(&eng, &allow_writes);
+    const bool is_server = (eng == yami_voice_engine_server());
+
     app_hello_set_voice_state(s_audio.controller, YAMI_VOICE_LISTENING);
     play_tone_hz(659.25f, 80, 6800);
 
-    yami_ws_t ws = {.sock = -1, .connected = false};
-    bool ws_ready = (yami_ws_connect(&ws, s_audio.backend_url, "/v1/ws/voice", 3500) == 0);
-    if (ws_ready) {
-        ESP_LOGI(TAG, "Full-duplex WS connected: %s/v1/ws/voice", s_audio.backend_url);
+    yami_server_stream_t *stream = NULL;
+    if (is_server) {
+        (void)yami_voice_engine_server_stream_begin(&stream);
     }
 
     size_t captured = 0;
+    size_t backup_len = 0;
     uint8_t chunk[2048];
     while (s_audio.phase == YAMI_TURN_RECORDING || rb_available(&s_audio.up_rb) > 0) {
         size_t n = rb_pop(&s_audio.up_rb, chunk, sizeof(chunk));
         if (n > 0) {
-            if (backup_buf && captured + n <= YAMI_MAX_RECORD_BYTES) {
-                memcpy(backup_buf + captured, chunk, n);
+            if (backup_buf && backup_len + n <= YAMI_MAX_RECORD_BYTES) {
+                memcpy(backup_buf + backup_len, chunk, n);
+                backup_len += n;
             }
             captured += n;
-            if (ws_ready && yami_ws_send_binary(&ws, chunk, n) != 0) {
-                yami_ws_close(&ws);
-                ws_ready = false;
+            if (is_server && stream) {
+                (void)yami_voice_engine_server_stream_send(stream, chunk, n);
             }
         } else if (s_audio.turn_eof) {
             break;
@@ -608,14 +1043,16 @@ static void run_full_duplex_ws_turn(uint8_t *backup_buf)
         }
     }
 
-    if (s_audio.barge_in && captured < 4096) {
+    if ((s_audio.barge_in && captured < 4096) || (!is_server && s_audio.barge_in)) {
         /* Empty wake timeout */
-        if (ws_ready) {
-            (void)yami_ws_send_text(&ws, "{\"type\":\"cancel\"}");
-            yami_ws_close(&ws);
+        if (stream) {
+            yami_voice_engine_server_stream_cancel(stream);
         }
+        audio_lock();
         s_audio.phase = YAMI_TURN_IDLE;
         s_audio.busy = false;
+        s_audio.barge_in = false;
+        audio_unlock();
         app_hello_set_voice_state(s_audio.controller, YAMI_VOICE_IDLE);
         return;
     }
@@ -623,137 +1060,38 @@ static void run_full_duplex_ws_turn(uint8_t *backup_buf)
     app_hello_set_voice_state(s_audio.controller, YAMI_VOICE_THINKING);
     play_tone_hz(523.25f, 55, 4800);
 
+    const yami_voice_sink_t sink = {
+        .write_pcm = audio_sink_write_pcm,
+        .is_cancelled = audio_sink_is_cancelled,
+        .set_voice_state = audio_sink_set_voice_state,
+        .ctx = NULL,
+    };
+
     bool replied = false;
-    bool ws_turn_sent = false;
-    if (ws_ready) {
-        const char *eot = "{\"type\":\"end_of_turn\"}";
-        if (yami_ws_send_text(&ws, eot) == 0) {
-            ws_turn_sent = true;
-            size_t eff_cap = 256 * 1024;
-            uint8_t *rx_buf = heap_caps_malloc(eff_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (!rx_buf) {
-                eff_cap = 48 * 1024;
-                rx_buf = heap_caps_malloc(eff_cap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-            }
-            if (!rx_buf) {
-                eff_cap = 0;
-            }
-            bool speaking_started = false;
-            bool played = false;
-            int idle_timeouts = 0;
+    int err_reason = YAMI_ERR_NONE;
+    esp_err_t turn_err = ESP_OK;
 
-            while (rx_buf && idle_timeouts < 120) {
-                if (s_audio.barge_in) {
-                    (void)yami_ws_send_text(&ws, "{\"type\":\"cancel\"}");
-                    break;
-                }
-                uint8_t opcode = 0;
-                size_t flen = 0;
-                int rr = yami_ws_recv_frame(&ws, &opcode, rx_buf, eff_cap - 1, &flen, 150);
-                if (rr == 0) {
-                    idle_timeouts++;
-                    continue;
-                }
-                if (rr < 0) {
-                    break;
-                }
-                idle_timeouts = 0;
-
-                if (opcode == YAMI_WS_OP_TEXT) {
-                    rx_buf[flen] = '\0';
-                    if (strstr((const char *)rx_buf, "\"capture_photo\"") != NULL) {
-                        char req_id[48] = {0};
-                        const char *rk = strstr((const char *)rx_buf, "\"req_id\"");
-                        if (rk) {
-                            const char *colon = strchr(rk, ':');
-                            const char *q1 = colon ? strchr(colon, '"') : NULL;
-                            const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
-                            if (q1 && q2 && (size_t)(q2 - q1 - 1) < sizeof(req_id)) {
-                                memcpy(req_id, q1 + 1, (size_t)(q2 - q1 - 1));
-                                req_id[q2 - q1 - 1] = '\0';
-                            }
-                        }
-                        upload_camera_tool_photo(req_id);
-                        continue;
-                    }
-                    if (strstr((const char *)rx_buf, "\"pomodoro_start\"") != NULL) {
-                        char asg_id[65] = {0};
-                        char ptitle[40] = {0};
-                        int mins = 25;
-                        const char *ak = strstr((const char *)rx_buf, "\"assignment_id\"");
-                        if (ak) {
-                            const char *c = strchr(ak, ':');
-                            const char *q1 = c ? strchr(c, '"') : NULL;
-                            const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
-                            if (q1 && q2 && (size_t)(q2 - q1 - 1) < sizeof(asg_id)) {
-                                memcpy(asg_id, q1 + 1, (size_t)(q2 - q1 - 1));
-                                asg_id[q2 - q1 - 1] = '\0';
-                            }
-                        }
-                        const char *tk = strstr((const char *)rx_buf, "\"title\"");
-                        if (tk) {
-                            const char *c = strchr(tk, ':');
-                            const char *q1 = c ? strchr(c, '"') : NULL;
-                            const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
-                            if (q1 && q2 && (size_t)(q2 - q1 - 1) < sizeof(ptitle)) {
-                                memcpy(ptitle, q1 + 1, (size_t)(q2 - q1 - 1));
-                                ptitle[q2 - q1 - 1] = '\0';
-                            }
-                        }
-                        const char *mk = strstr((const char *)rx_buf, "\"minutes\"");
-                        if (mk) {
-                            const char *c = strchr(mk, ':');
-                            if (c) {
-                                mins = atoi(c + 1);
-                            }
-                        }
-                        app_hello_start_pomodoro(s_audio.controller, asg_id, ptitle, mins);
-                        continue;
-                    }
-                    cJSON *event = cJSON_Parse((const char *)rx_buf);
-                    const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(event, "type"));
-                    const bool done = type && strcmp(type, "turn_done") == 0;
-                    const bool cancelled = type && strcmp(type, "cancelled") == 0;
-                    if (done) {
-                        replied = played && !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(event, "audio_available"));
-                    }
-                    cJSON_Delete(event);
-                    if (done || cancelled) {
-                        break;
-                    }
-                } else if (opcode == YAMI_WS_OP_BINARY && flen >= 2) {
-                    if (!speaking_started) {
-                        speaking_started = true;
-                        s_audio.phase = YAMI_TURN_SPEAKING;
-                        app_hello_set_voice_state(s_audio.controller, YAMI_VOICE_SPEAKING);
-                    }
-                    const size_t aligned = flen & ~(size_t)1;
-                    for (size_t off = 0; off < aligned;) {
-                        if (s_audio.barge_in) {
-                            (void)yami_ws_send_text(&ws, "{\"type\":\"cancel\"}");
-                            goto ws_finish;
-                        }
-                        size_t step = (aligned - off > 2048) ? 2048 : (aligned - off);
-                        if (!spk_write_with_ref(rx_buf + off, step)) {
-                            goto ws_finish;
-                        }
-                        off += step;
-                    }
-                    played = true;
-                }
-            }
-ws_finish:
-            if (rx_buf) {
-                free(rx_buf);
-            }
+    if (is_server) {
+        if (stream) {
+            turn_err = yami_voice_engine_server_stream_finish(
+                stream, backup_buf, backup_len, &sink, &replied
+            );
+        } else if (backup_buf && backup_len > 1000 && !s_audio.barge_in) {
+            turn_err = eng->run_audio_turn(backup_buf, backup_len, allow_writes, &sink, &err_reason);
+            replied = (turn_err == ESP_OK);
         }
-        yami_ws_close(&ws);
-    }
-
-    /* Once the turn was sent, the server may have already applied its actions. */
-    if (!ws_turn_sent && backup_buf && captured > 1000 && captured <= YAMI_MAX_RECORD_BYTES && !s_audio.barge_in) {
-        ESP_LOGW(TAG, "WS unavailable; running HTTP fallback (%u bytes)", (unsigned)captured);
-        replied = run_http_fallback_turn(backup_buf, captured);
+    } else {
+        if (eng == yami_voice_engine_pipeline()) {
+            yami_voice_engine_pipeline_set_student_slot(
+                app_hello_get_student_slot(s_audio.controller)
+            );
+        }
+        if (backup_buf && backup_len > 1000) {
+            turn_err = eng->run_audio_turn(backup_buf, backup_len, allow_writes, &sink, &err_reason);
+            replied = (turn_err == ESP_OK);
+        } else if (!backup_buf) {
+            err_reason = YAMI_ERR_INTERNAL;
+        }
     }
 
     if (s_audio.barge_in_retrigger) {
@@ -766,14 +1104,38 @@ ws_finish:
         return;
     }
 
+    const bool cancelled = s_audio.barge_in;
+    if (!replied && !cancelled && !is_server) {
+        if (err_reason == YAMI_ERR_NONE) {
+            err_reason = (turn_err == ESP_ERR_INVALID_STATE)
+                             ? YAMI_ERR_TIME_UNSYNCED
+                             : ((turn_err == ESP_ERR_INVALID_ARG) ? YAMI_ERR_MISSING_KEY : YAMI_ERR_NETWORK);
+        }
+        ESP_LOGW(TAG, "Voice turn failed (engine=%s, err=0x%x, reason=%d)",
+                 eng->name ? eng->name : "?", turn_err, err_reason);
+        play_error_cue((yami_voice_err_reason_t)err_reason);
+    }
+
+    audio_lock();
     s_audio.phase = YAMI_TURN_IDLE;
     s_audio.busy = false;
-    app_hello_set_voice_state(s_audio.controller, replied || s_audio.barge_in ? YAMI_VOICE_IDLE : YAMI_VOICE_ERROR);
+    s_audio.barge_in = false;
+    audio_unlock();
+
+    app_hello_set_voice_state(
+        s_audio.controller,
+        (replied || cancelled) ? YAMI_VOICE_IDLE : YAMI_VOICE_ERROR
+    );
     yami_net_request_sync();
 }
 
 static void capture_and_run_vision_turn(bool is_submission)
 {
+    const yami_voice_engine_t *eng = NULL;
+    bool allow_writes = true;
+    audio_get_engine_snapshot(&eng, &allow_writes);
+    const bool is_server = (eng == yami_voice_engine_server());
+
     char assignment[65] = {0};
     if (is_submission) {
         app_hello_get_submission_assignment(s_audio.controller, assignment, sizeof(assignment));
@@ -781,7 +1143,12 @@ static void capture_and_run_vision_turn(bool is_submission)
             return;
         }
     }
+
+    audio_lock();
     s_audio.busy = true;
+    s_audio.barge_in = false;
+    audio_unlock();
+
     app_hello_set_voice_state(s_audio.controller, YAMI_VOICE_THINKING);
     play_tone_hz(880.0f, 65, 6500);
 
@@ -791,64 +1158,70 @@ static void capture_and_run_vision_turn(bool is_submission)
     if (cam_err != ESP_OK || !jpeg || jpeg_size < 64) {
         ESP_LOGW(TAG, "Camera capture failed (0x%x)", cam_err);
         play_tone_hz(330.0f, 180, 6500);
-        if (jpeg) {
-            free(jpeg);
-        }
-        app_hello_set_voice_state(s_audio.controller, YAMI_VOICE_IDLE);
+        free(jpeg);
+        audio_lock();
+        s_audio.phase = YAMI_TURN_IDLE;
         s_audio.busy = false;
+        audio_unlock();
+        app_hello_set_voice_state(s_audio.controller, YAMI_VOICE_IDLE);
         return;
     }
 
-    char url[320];
-    snprintf(url, sizeof(url), "%s/v1/vision/capture-turn?purpose=%s%s%s",
-             s_audio.backend_url, is_submission ? "submission" : "question",
-             assignment[0] ? "&assignment_id=" : "", assignment);
-    esp_http_client_config_t cfg = {
-        .disable_auto_redirect = true,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .url = url,
-        .method = HTTP_METHOD_POST,
-        .timeout_ms = 30000,
+    const yami_voice_sink_t sink = {
+        .write_pcm = audio_sink_write_pcm,
+        .is_cancelled = audio_sink_is_cancelled,
+        .set_voice_state = audio_sink_set_voice_state,
+        .ctx = NULL,
     };
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (client) {
-        esp_http_client_set_header(client, "Content-Type", "image/jpeg");
-        set_device_headers(client);
-        esp_http_client_set_post_field(client, (const char *)jpeg, (int)jpeg_size);
-        if (esp_http_client_open(client, (int)jpeg_size) == ESP_OK &&
-            esp_http_client_write(client, (const char *)jpeg, (int)jpeg_size) == (int)jpeg_size) {
-            (void)esp_http_client_fetch_headers(client);
-            if (esp_http_client_get_status_code(client) == 200) {
-                size_t alloc_sz = 256 * 1024;
-                uint8_t *pcm_buf = heap_caps_malloc(alloc_sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-                if (pcm_buf) {
-                    size_t total_rx = 0;
-                    while (total_rx < alloc_sz) {
-                        size_t want = (alloc_sz - total_rx > 4096) ? 4096 : (alloc_sz - total_rx);
-                        int r = esp_http_client_read(client, (char *)(pcm_buf + total_rx), (int)want);
-                        if (r <= 0) {
-                            break;
-                        }
-                        total_rx += (size_t)r;
-                    }
-                    const size_t aligned = total_rx & ~(size_t)1;
-                    app_hello_set_voice_state(s_audio.controller, YAMI_VOICE_SPEAKING);
-                    for (size_t off = 0; off < aligned;) {
-                        size_t step = (aligned - off > 4096) ? 4096 : (aligned - off);
-                        spk_write_with_ref(pcm_buf + off, step);
-                        off += step;
-                    }
-                    free(pcm_buf);
-                }
-            }
-        }
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-    }
+
+    const bool eff_submission = is_submission && (is_server || allow_writes);
+    esp_err_t verr = eng->run_vision_turn(
+        jpeg,
+        jpeg_size,
+        eff_submission,
+        eff_submission ? assignment : NULL,
+        &sink
+    );
     free(jpeg);
-    app_hello_set_voice_state(s_audio.controller, YAMI_VOICE_IDLE);
+
+    const bool cancelled = s_audio.barge_in;
+    if (verr != ESP_OK && !cancelled && !is_server) {
+        int reason = YAMI_ERR_NETWORK;
+        if (eng == yami_voice_engine_pipeline()) {
+            reason = yami_voice_engine_pipeline_last_err_reason();
+        }
+        if (reason == YAMI_ERR_NONE) {
+            reason = (verr == ESP_ERR_INVALID_STATE)
+                         ? YAMI_ERR_TIME_UNSYNCED
+                         : ((verr == ESP_ERR_INVALID_ARG) ? YAMI_ERR_MISSING_KEY : YAMI_ERR_NETWORK);
+        }
+        ESP_LOGW(TAG, "Vision turn failed (engine=%s, err=0x%x, reason=%d)",
+                 eng->name ? eng->name : "?", verr, reason);
+        play_error_cue((yami_voice_err_reason_t)reason);
+    }
+
+    audio_lock();
+    s_audio.phase = YAMI_TURN_IDLE;
     s_audio.busy = false;
+    s_audio.barge_in = false;
+    audio_unlock();
+
+    app_hello_set_voice_state(
+        s_audio.controller,
+        (verr == ESP_OK || cancelled || is_server) ? YAMI_VOICE_IDLE : YAMI_VOICE_ERROR
+    );
     yami_net_request_sync();
+}
+
+static void audio_copy_server_url(char *out, size_t cap)
+{
+    if (!out || cap == 0U) {
+        return;
+    }
+    yami_voice_engine_server_get_backend_url(out, cap);
+    if (out[0] == '\0') {
+        snprintf(out, cap, "%s", s_audio.backend_url);
+    }
 }
 
 static void upload_camera_tool_photo(const char *req_id)
@@ -858,11 +1231,13 @@ static void upload_camera_tool_photo(const char *req_id)
     size_t jpeg_size = 0;
     const esp_err_t cap_err = yami_camera_capture_jpeg(&jpeg, &jpeg_size);
     if (cap_err == ESP_OK && jpeg && jpeg_size >= 64) {
+        char base_url[128] = {0};
+        audio_copy_server_url(base_url, sizeof(base_url));
         char url[288];
         if (req_id && req_id[0]) {
-            snprintf(url, sizeof(url), "%s/v1/devices/camera/upload?req_id=%s", s_audio.backend_url, req_id);
+            snprintf(url, sizeof(url), "%s/v1/devices/camera/upload?req_id=%s", base_url, req_id);
         } else {
-            snprintf(url, sizeof(url), "%s/v1/devices/camera/upload", s_audio.backend_url);
+            snprintf(url, sizeof(url), "%s/v1/devices/camera/upload", base_url);
         }
         esp_http_client_config_t cfg = {
             .disable_auto_redirect = true,
@@ -890,20 +1265,22 @@ static void upload_camera_tool_photo(const char *req_id)
     } else {
         ESP_LOGW(TAG, "Camera tool capture failed (req=%s, err=0x%x)", req_id ? req_id : "", cap_err);
     }
-    if (jpeg) {
-        free(jpeg);
-    }
+    free(jpeg);
 }
 
 static void capture_and_run_desk_check(void)
 {
+    audio_lock();
     s_audio.busy = true;
+    audio_unlock();
     play_tone_hz(880.0f, 80, 4800);
     uint8_t *jpeg = NULL;
     size_t jpeg_size = 0;
     if (yami_camera_capture_jpeg(&jpeg, &jpeg_size) == ESP_OK && jpeg && jpeg_size >= 64) {
+        char base_url[128] = {0};
+        audio_copy_server_url(base_url, sizeof(base_url));
         char url[256];
-        snprintf(url, sizeof(url), "%s/v1/vision/desk-check", s_audio.backend_url);
+        snprintf(url, sizeof(url), "%s/v1/vision/desk-check", base_url);
         esp_http_client_config_t cfg = {
             .disable_auto_redirect = true,
             .crt_bundle_attach = esp_crt_bundle_attach,
@@ -920,11 +1297,13 @@ static void capture_and_run_desk_check(void)
             esp_http_client_cleanup(client);
         }
     }
-    if (jpeg) {
-        free(jpeg);
-    }
+    free(jpeg);
+    audio_lock();
     s_audio.busy = false;
+    audio_unlock();
 }
+
+/* ---------------- Server Scheduled Reminders ---------------- */
 
 #define YAMI_REMINDER_ID_SIZE 65
 #define YAMI_REMINDER_MAX_BYTES (1024 * 1024)
@@ -964,8 +1343,10 @@ static esp_err_t reminder_response_header(esp_http_client_event_t *event)
 static void fetch_scheduled_reminder(void)
 {
     yami_reminder_audio_t reminder = {.slot = app_hello_get_student_slot(s_audio.controller)};
+    char base_url[128] = {0};
+    audio_copy_server_url(base_url, sizeof(base_url));
     char url[240];
-    snprintf(url, sizeof(url), "%s/v1/devices/reminders/claim?slot=%d", s_audio.backend_url, reminder.slot);
+    snprintf(url, sizeof(url), "%s/v1/devices/reminders/claim?slot=%d", base_url, reminder.slot);
     const esp_http_client_config_t config = {
         .disable_auto_redirect = true,
         .url = url, .method = HTTP_METHOD_POST, .timeout_ms = 12000,
@@ -1004,8 +1385,10 @@ static void fetch_scheduled_reminder(void)
 
 static bool post_reminder_receipt(const char *id)
 {
+    char base_url[128] = {0};
+    audio_copy_server_url(base_url, sizeof(base_url));
     char url[256];
-    snprintf(url, sizeof(url), "%s/v1/devices/reminders/%s/played", s_audio.backend_url, id);
+    snprintf(url, sizeof(url), "%s/v1/devices/reminders/%s/played", base_url, id);
     const esp_http_client_config_t config = {
         .disable_auto_redirect = true,
         .url = url, .method = HTTP_METHOD_POST, .timeout_ms = 2500,
@@ -1028,12 +1411,16 @@ static void reminder_net_task(void *arg)
     char pending_receipt[YAMI_REMINDER_ID_SIZE];
     strlcpy(pending_receipt, s_last_played_reminder, sizeof(pending_receipt));
     for (;;) {
-        if (pending_receipt[0] && post_reminder_receipt(pending_receipt)) {
-            pending_receipt[0] = '\0';
-        }
-        if (!pending_receipt[0] && reminder_playback_available() &&
-            uxQueueMessagesWaiting(s_reminder_audio) == 0) {
-            fetch_scheduled_reminder();
+        const yami_voice_engine_t *eng = NULL;
+        audio_get_engine_snapshot(&eng, NULL);
+        if (eng == yami_voice_engine_server()) {
+            if (pending_receipt[0] && post_reminder_receipt(pending_receipt)) {
+                pending_receipt[0] = '\0';
+            }
+            if (!pending_receipt[0] && reminder_playback_available() &&
+                uxQueueMessagesWaiting(s_reminder_audio) == 0) {
+                fetch_scheduled_reminder();
+            }
         }
         char played[YAMI_REMINDER_ID_SIZE];
         if (xQueueReceive(s_reminder_receipts, played, pdMS_TO_TICKS(15000)) == pdTRUE) {
@@ -1052,9 +1439,18 @@ static void play_scheduled_reminder(yami_reminder_audio_t *reminder)
 
     bool played = strcmp(s_last_played_reminder, reminder->id) == 0;
     if (!played) {
-        s_audio.busy = true;
-        s_audio.barge_in = false;
-        s_audio.phase = YAMI_TURN_SPEAKING;
+        audio_lock();
+        const bool slot_ok = (!s_audio.busy && s_audio.phase == YAMI_TURN_IDLE);
+        if (slot_ok) {
+            s_audio.busy = true;
+            s_audio.barge_in = false;
+            s_audio.phase = YAMI_TURN_SPEAKING;
+        }
+        audio_unlock();
+        if (!slot_ok) {
+            free(reminder->pcm);
+            return;
+        }
         app_hello_set_voice_state(s_audio.controller, YAMI_VOICE_SPEAKING);
         size_t offset = 0;
         while (offset < reminder->size && !s_audio.barge_in &&
@@ -1067,12 +1463,14 @@ static void play_scheduled_reminder(yami_reminder_audio_t *reminder)
             offset += bytes;
         }
         played = offset == reminder->size;
+        audio_lock();
         s_audio.phase = YAMI_TURN_IDLE;
         s_audio.busy = false;
         s_audio.barge_in = false;
         if (s_audio.ptt_held) {
             s_audio.ptt_trigger = true;
         }
+        audio_unlock();
         app_hello_set_voice_state(s_audio.controller, YAMI_VOICE_IDLE);
     }
     free(reminder->pcm);
@@ -1178,7 +1576,7 @@ static void yami_voice_net_task(void *arg)
 
     for (;;) {
         if (xSemaphoreTake(s_audio.turn_start_sem, pdMS_TO_TICKS(50)) == pdTRUE) {
-            run_full_duplex_ws_turn(backup_buf);
+            run_voice_turn(backup_buf);
             continue;
         }
         if (s_audio.vision_trigger && !s_audio.busy) {
@@ -1220,13 +1618,23 @@ esp_err_t yami_audio_start(app_hello_handle_t controller, const char *backend_ba
     if (!yami_nvs_load_backend_url(s_audio.backend_url, sizeof(s_audio.backend_url))) {
         snprintf(s_audio.backend_url, sizeof(s_audio.backend_url), "%s", backend_base_url);
     }
+    yami_voice_engine_server_set_backend_url(s_audio.backend_url);
+    yami_voice_engine_server_set_callbacks(on_server_capture_photo, on_server_pomodoro, NULL);
+
+    audio_lock();
+    if (!s_audio.engine) {
+        s_audio.engine = yami_voice_engine_server();
+        s_audio.allow_writes = true;
+    }
+    audio_unlock();
+
     ESP_LOGI(TAG, "Audio/vision backend URL: %s", s_audio.backend_url);
     s_audio.interact_ready_sem = xSemaphoreCreateBinary();
     s_audio.turn_start_sem = xSemaphoreCreateBinary();
     s_camera_requests = xQueueCreate(1, sizeof(yami_camera_request_t));
     s_audio.phase = YAMI_TURN_IDLE;
-    /* Core 0: WebSocket voice & vision I/O (Priority 4, decoupled from Core 1 AFE/WakeNet DSP) */
-    xTaskCreatePinnedToCore(yami_voice_net_task, "yami_voice_net", 12 * 1024, NULL, 4, NULL, 0);
+    /* Core 0: Voice & vision I/O (Priority 4, decoupled from Core 1 AFE/WakeNet DSP) */
+    xTaskCreatePinnedToCore(yami_voice_net_task, "yami_voice_net", 16 * 1024, NULL, 4, NULL, 0);
     return ESP_OK;
 }
 
@@ -1234,26 +1642,6 @@ void yami_audio_notify_interact_ready(void)
 {
     if (s_audio.interact_ready_sem) {
         xSemaphoreGive(s_audio.interact_ready_sem);
-    }
-}
-
-void yami_audio_trigger_voice_turn(void)
-{
-    s_audio.ptt_trigger = true;
-}
-
-void yami_audio_trigger_vision_turn(bool is_submission)
-{
-    if (!s_audio.busy) {
-        s_audio.vision_is_submission = is_submission;
-        s_audio.vision_trigger = true;
-    }
-}
-
-void yami_audio_trigger_desk_check(void)
-{
-    if (!s_audio.busy) {
-        s_audio.desk_check_trigger = true;
     }
 }
 
@@ -1271,16 +1659,6 @@ bool yami_audio_queue_camera_capture(const char *request_id, int student_slot)
     return xQueueSend(s_camera_requests, &capture, 0) == pdTRUE;
 }
 
-void yami_audio_set_ptt_held(bool held)
-{
-    s_audio.ptt_held = held;
-}
-
-bool yami_audio_is_busy(void)
-{
-    return s_audio.busy;
-}
-
 int yami_audio_cycle_volume(void)
 {
     s_audio.volume_idx = (s_audio.volume_idx + 1) % 4;
@@ -1291,3 +1669,5 @@ int yami_audio_cycle_volume(void)
     play_tone_hz(659.25f, 70, 5000);
     return vol;
 }
+
+#endif /* YAMI_HOST_TEST */
