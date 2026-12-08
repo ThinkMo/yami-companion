@@ -1,0 +1,678 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>芽米伴学 · 设备控制台</title>
+<style>
+:root{
+  --bg:#f4f2ec;--card:#ffffff;--pine:#1b4332;--pine2:#2d6a4f;--mint:#e9f3ed;
+  --gold:#d99b26;--red:#c94040;--txt:#1f2933;--muted:#616e7c;--line:#e3dfd6;
+  --radius:14px;--shadow:0 2px 10px rgba(27,67,50,.07);
+}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--txt);line-height:1.45;padding-bottom:32px}
+header{background:linear-gradient(135deg,var(--pine),var(--pine2));color:#fff;padding:16px 16px 12px;position:sticky;top:0;z-index:20;box-shadow:0 2px 12px rgba(0,0,0,.12)}
+.top-row{display:flex;align-items:center;justify-content:space-between;gap:8px;max-width:860px;margin:0 auto}
+.brand{font-size:18px;font-weight:700;letter-spacing:.3px}
+.sub{font-size:12px;opacity:.86;margin-top:2px}
+.badges{display:flex;flex-wrap:wrap;gap:6px;max-width:860px;margin:10px auto 0}
+.badge{font-size:12px;padding:3px 9px;border-radius:999px;background:rgba(255,255,255,.16);color:#fff;white-space:nowrap}
+.badge.ok{background:rgba(82,183,136,.35)}
+.badge.warn{background:rgba(217,155,38,.45)}
+.wrap{max-width:860px;margin:14px auto 0;padding:0 12px}
+.tabs{display:flex;gap:6px;overflow-x:auto;padding-bottom:6px;margin-bottom:10px}
+.tab{border:1px solid var(--line);background:var(--card);color:var(--txt);padding:8px 13px;border-radius:999px;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap}
+.tab.active{background:var(--pine);color:#fff;border-color:var(--pine)}
+.panel{display:none}
+.panel.active{display:block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:14px;margin-bottom:12px;box-shadow:var(--shadow)}
+.card h3{margin:0 0 10px;font-size:15px;color:var(--pine);display:flex;align-items:center;justify-content:space-between}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}
+label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px;font-weight:600}
+input,select,textarea{width:100%;padding:9px 10px;border:1px solid #d5d0c5;border-radius:10px;font-size:14px;background:#fff;color:var(--txt)}
+textarea{min-height:92px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--pine2);box-shadow:0 0 0 2px rgba(45,106,79,.15)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.btn{border:0;border-radius:10px;padding:9px 14px;font-size:13px;font-weight:600;cursor:pointer;background:var(--pine);color:#fff;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.btn.sec{background:var(--mint);color:var(--pine)}
+.btn.warn{background:#fdf3dc;color:#8a5a00;border:1px solid #f0d799}
+.btn.danger{background:#fbeaea;color:var(--red);border:1px solid #efc2c2}
+.btn.sm{padding:6px 10px;font-size:12px;border-radius:8px}
+.btn:disabled{opacity:.55;cursor:not-allowed}
+.list-item{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
+.list-item:last-child{border-bottom:0;padding-bottom:0}
+.muted{color:var(--muted);font-size:12px}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--mint);color:var(--pine)}
+.pill.done{background:#e6e8eb;color:#52606d;text-decoration:line-through}
+.chk{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--txt);margin:6px 0;cursor:pointer}
+.chk input{width:auto}
+.days{display:flex;gap:4px;flex-wrap:wrap}
+.days label{display:inline-flex;align-items:center;gap:3px;background:#f8f7f3;border:1px solid var(--line);padding:4px 8px;border-radius:8px;font-size:12px;margin:0;color:var(--txt);cursor:pointer}
+.days input{width:auto}
+.bar-bg{height:9px;background:#ebe8e0;border-radius:999px;overflow:hidden;margin-top:4px}
+.bar-fg{height:100%;background:var(--pine2);transition:width .25s}
+.bar-fg.gold{background:var(--gold)}
+.toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#1f2933;color:#fff;padding:10px 16px;border-radius:999px;font-size:13px;z-index:50;display:none;max-width:92%;box-shadow:0 6px 20px rgba(0,0,0,.2)}
+.toast.show{display:block}
+.pin-banner{background:#fff8e6;border:1px solid #f0d799;border-radius:var(--radius);padding:12px;margin-bottom:12px;display:none}
+.pin-banner.show{display:block}
+</style>
+</head>
+<body>
+<header>
+  <div class="top-row">
+    <div>
+      <div class="brand">芽米伴学 · 设备本地控制台</div>
+      <div class="sub" id="hdr-sub">正在连接设备...</div>
+    </div>
+    <button class="btn sm sec" onclick="refreshAll()">刷新</button>
+  </div>
+  <div class="badges" id="hdr-badges"></div>
+</header>
+
+<div class="wrap">
+  <div class="pin-banner" id="pin-banner">
+    <div style="font-weight:700;font-size:13px;margin-bottom:6px">🔒 设备已启用管理 PIN，请输入 PIN 解锁操作</div>
+    <div class="row">
+      <input id="pin-input" type="password" inputmode="numeric" placeholder="输入管理 PIN" style="max-width:200px">
+      <button class="btn sm" onclick="unlockPin()">解锁</button>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="hw" onclick="showTab('hw')">今日作业</button>
+    <button class="tab" data-tab="dict" onclick="showTab('dict')">听写与提醒</button>
+    <button class="tab" data-tab="pet" onclick="showTab('pet')">宠物屋</button>
+    <button class="tab" data-tab="cfg" onclick="showTab('cfg')">模式与凭证</button>
+    <button class="tab" data-tab="bak" onclick="showTab('bak')">备份迁移</button>
+  </div>
+
+  <!-- Tab 1: Students & Homework -->
+  <section id="tab-hw" class="panel active">
+    <div class="card">
+      <h3>学生切换与档案</h3>
+      <div class="row" id="stu-switcher" style="margin-bottom:10px"></div>
+      <div class="grid">
+        <div><label>姓名</label><input id="stu-name" placeholder="例如：小芽"></div>
+        <div><label>年级 (1-9)</label><input id="stu-grade" type="number" min="1" max="9"></div>
+        <div><label>教材版本</label><input id="stu-tb" placeholder="人教版"></div>
+      </div>
+      <label class="chk" style="margin-top:8px"><input id="stu-cam" type="checkbox"> 允许拍照答疑与作业核验</label>
+      <div class="row" style="margin-top:8px">
+        <button class="btn sm" onclick="saveStudent()">保存当前学生档案</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>今日作业</span>
+        <button class="btn sm danger" onclick="clearAssignments()">清空列表</button>
+      </h3>
+      <div class="grid" style="margin-bottom:10px">
+        <div>
+          <label>科目</label>
+          <select id="asg-subj">
+            <option value="数学">数学</option>
+            <option value="语文">语文</option>
+            <option value="英语">英语</option>
+            <option value="科学">科学</option>
+            <option value="家校通知">家校通知</option>
+          </select>
+        </div>
+        <div><label>作业内容</label><input id="asg-content" placeholder="例如：口算练习 20 题"></div>
+        <div><label>页码 / 范围</label><input id="asg-page" placeholder="例如：P18"></div>
+      </div>
+      <button class="btn sm" onclick="addAssignment()">添加作业</button>
+      <div id="asg-list" style="margin-top:12px"></div>
+    </div>
+  </section>
+
+  <!-- Tab 2: Dictations & Routines -->
+  <section id="tab-dict" class="panel">
+    <div class="card">
+      <h3>词汇听写</h3>
+      <div id="dict-status" class="muted" style="margin-bottom:10px"></div>
+      <div class="grid" style="margin-bottom:10px">
+        <div>
+          <label>科目</label>
+          <select id="dict-subj">
+            <option value="语文">语文</option>
+            <option value="英语">英语</option>
+          </select>
+        </div>
+        <div><label>听写标题</label><input id="dict-title" placeholder="例如：第一单元生词"></div>
+        <div><label>词表（逗号或空格分隔）</label><input id="dict-words" placeholder="春风, 花朵, 校园"></div>
+      </div>
+      <div class="row">
+        <button class="btn sm" onclick="startDictation()">开始新听写</button>
+        <button class="btn sm sec" onclick="ctrlDictation('repeat')">重读当前词</button>
+        <button class="btn sm sec" onclick="ctrlDictation('next')">下一个</button>
+        <button class="btn sm warn" onclick="ctrlDictation('skip')">跳过</button>
+        <button class="btn sm" onclick="ctrlDictation('complete')">完成听写</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>定时提醒与作息</h3>
+      <div class="grid" style="margin-bottom:8px">
+        <div><label>提醒内容</label><input id="rtn-title" placeholder="例如：开始写数学作业"></div>
+        <div><label>时间 (HH:MM)</label><input id="rtn-time" type="time" value="19:30"></div>
+      </div>
+      <div class="days" id="rtn-days" style="margin-bottom:10px">
+        <label><input type="checkbox" value="1" checked>一</label>
+        <label><input type="checkbox" value="2" checked>二</label>
+        <label><input type="checkbox" value="3" checked>三</label>
+        <label><input type="checkbox" value="4" checked>四</label>
+        <label><input type="checkbox" value="5" checked>五</label>
+        <label><input type="checkbox" value="6">六</label>
+        <label><input type="checkbox" value="7">日</label>
+      </div>
+      <button class="btn sm" onclick="createRoutine()">添加定时提醒</button>
+      <div id="rtn-list" style="margin-top:12px"></div>
+    </div>
+  </section>
+
+  <!-- Tab 3: Pet House -->
+  <section id="tab-pet" class="panel">
+    <div class="card">
+      <h3>电子宠物状态</h3>
+      <div id="pet-info"></div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn sm" onclick="petAction('feed',{slot:0})">喂主粮</button>
+        <button class="btn sm" onclick="petAction('feed',{slot:1})">喂加餐</button>
+        <button class="btn sm" onclick="petAction('feed',{slot:2})">喂大餐</button>
+        <button class="btn sm sec" onclick="petAction('play',{})">陪玩 (+开心)</button>
+        <button class="btn sm warn" onclick="petAction('upgrade',{})">升级小窝</button>
+        <button class="btn sm danger" id="btn-recall" style="display:none" onclick="petAction('recall',{})">召回宠物 (100币)</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>领养 / 更换伙伴</h3>
+      <div class="grid">
+        <div>
+          <label>选择品种</label>
+          <select id="pet-breed">
+            <option value="0">柯基犬 (Corgi)</option>
+            <option value="1">柴犬 (Shiba)</option>
+            <option value="2">哈士奇 (Husky)</option>
+            <option value="3">橘猫 (Orange Cat)</option>
+            <option value="4">布偶猫 (Ragdoll)</option>
+            <option value="5">暹罗猫 (Siamese)</option>
+            <option value="6">垂耳兔 (Lop Rabbit)</option>
+            <option value="7">安哥拉兔 (Angora)</option>
+            <option value="8">斑点兔 (Spotted Rabbit)</option>
+          </select>
+        </div>
+        <div><label>宠物昵称</label><input id="pet-nick" placeholder="例如：糯米"></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn sm" onclick="adoptPet()">领养 / 改名</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 4: Mode & Credentials -->
+  <section id="tab-cfg" class="panel">
+    <div class="card">
+      <h3>运行模式与服务器地址</h3>
+      <div class="grid">
+        <div>
+          <label>模式选择</label>
+          <select id="cfg-mode">
+            <option value="auto">auto（有服务器连服务器，否则独立运行）</option>
+            <option value="server">server（强制家庭主机模式）</option>
+            <option value="standalone">standalone（纯独立直连云端模式）</option>
+          </select>
+        </div>
+        <div>
+          <label>家庭服务器 URL</label>
+          <div class="row">
+            <input id="cfg-backend" placeholder="http://192.168.1.20:8000" style="flex:1">
+            <button class="btn sm warn" type="button" onclick="clearBackendUrl()">清空</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>大模型配置 (OpenAI 兼容 / 腾讯混元)</span>
+        <button class="btn sm sec" type="button" onclick="runTest('llm')">测试 LLM</button>
+      </h3>
+      <div class="grid">
+        <div><label>LLM Base URL</label><input id="cfg-llm-url" placeholder="https://api.hunyuan.cloud.tencent.com/v1"></div>
+        <div><label>LLM API Key</label><input id="cfg-llm-key" placeholder="sk-... (****表示已保存)"></div>
+        <div><label>对话模型</label><input id="cfg-llm-model" placeholder="hunyuan-turbos-latest"></div>
+        <div><label>视觉模型</label><input id="cfg-llm-vmodel" placeholder="hunyuan-turbos-vision"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>腾讯云语音识别 / 合成 (ASR + TTS)</span>
+        <button class="btn sm sec" type="button" onclick="runTest('tencent')">测试腾讯云 TTS</button>
+      </h3>
+      <div class="grid">
+        <div><label>SecretId</label><input id="cfg-tc-id" placeholder="AKID..."></div>
+        <div><label>SecretKey</label><input id="cfg-tc-key" placeholder="****"></div>
+        <div><label>AppId (可选流式TTS)</label><input id="cfg-tc-app" placeholder="留空走HTTP合成"></div>
+        <div><label>音色 ID (VoiceType)</label><input id="cfg-tc-vt" type="number" placeholder="101001"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>钉钉 Stream 家长机器人</span>
+        <button class="btn sm sec" type="button" onclick="runTest('dingtalk')">测试钉钉凭证</button>
+      </h3>
+      <label class="chk"><input id="cfg-dt-en" type="checkbox"> 启用钉钉长连接机器人</label>
+      <div class="grid">
+        <div><label>Client ID (AppKey)</label><input id="cfg-dt-id" placeholder="ding..."></div>
+        <div><label>Client Secret</label><input id="cfg-dt-sec" placeholder="****"></div>
+        <div><label>家长白名单 ID (逗号分隔)</label><input id="cfg-dt-guard" placeholder="留空首次私聊自动提示"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>安全 PIN、隐私与高级选项</h3>
+      <div class="grid">
+        <div><label>管理页面 PIN (留空不设密码)</label><input id="cfg-pin" placeholder="4-8位数字或留空"></div>
+        <div><label>Realtime WS URL (可选)</label><input id="cfg-rt-url" placeholder="wss://..."></div>
+        <div><label>Realtime API Key (可选)</label><input id="cfg-rt-key" placeholder="****"></div>
+        <div><label>Realtime Model</label><input id="cfg-rt-model" placeholder=""></div>
+      </div>
+      <div class="row" style="margin-top:8px;gap:16px">
+        <label class="chk"><input id="cfg-fb-cloud" type="checkbox"> 服务器断开时回退独立模式</label>
+        <label class="chk"><input id="cfg-desk-ok" type="checkbox"> 允许钉钉远程桌面巡检拍照</label>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn" onclick="saveConfig()">保存全部设置并生效</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 5: Backup & Migration -->
+  <section id="tab-bak" class="panel">
+    <div class="card">
+      <h3>家庭数据备份导出 (Migration v1)</h3>
+      <p class="muted">导出学生档案、作业、听写、作息与宠物进度；不包含任何 API 密钥或管理 PIN，可安全导入本地电脑服务端。</p>
+      <div class="row">
+        <button class="btn sm" onclick="exportBackup(true)">下载 JSON 备份文件</button>
+        <button class="btn sm sec" onclick="exportBackup(false)">预览到下方文本框</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>导入家庭数据包</h3>
+      <div style="margin-bottom:8px"><input type="file" accept=".json,application/json" onchange="loadBackupFile(this)"></div>
+      <textarea id="bak-json" placeholder="在此粘贴 migration v1 JSON 或从文件选择..."></textarea>
+      <div class="row" style="margin-top:10px">
+        <button class="btn sm warn" onclick="importBackup()">导入并覆盖设备数据</button>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let pin = sessionStorage.getItem("yami_pin") || "";
+
+function toast(msg) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove("show"), 3200);
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (pin) headers["X-Yami-Pin"] = pin;
+  if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  let data = {};
+  try { data = await res.json(); } catch (_) {}
+  if (res.status === 401) {
+    $("pin-banner").classList.add("show");
+    throw new Error(data.message || "需要输入管理 PIN");
+  }
+  if (!res.ok) throw new Error(data.message || data.error || ("HTTP " + res.status));
+  return data;
+}
+
+function showTab(name) {
+  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
+  document.querySelectorAll(".panel").forEach(p => p.classList.toggle("active", p.id === "tab-" + name));
+}
+
+function unlockPin() {
+  pin = $("pin-input").value.trim();
+  sessionStorage.setItem("yami_pin", pin);
+  $("pin-banner").classList.remove("show");
+  refreshAll();
+}
+
+async function loadStatus() {
+  const st = await api("/api/status");
+  const locked = !!st.pin_required && !pin;
+  $("pin-banner").classList.toggle("show", locked);
+  const loc = st.local || {};
+  $("hdr-sub").textContent = `${st.mdns_host || "yami-device.local"} · IP ${st.ip_addr || "-"} · Wi-Fi ${st.wifi_ssid || "-"}`;
+  const badges = [
+    `<span class="badge ${st.active_mode==='standalone'?'ok':'warn'}">模式: ${esc(st.active_mode)} (${esc(st.mode_pref)})</span>`,
+    `<span class="badge ${st.time_synced?'ok':'warn'}">${st.time_synced?'时间已同步':'时间未同步'}</span>`,
+    `<span class="badge ${st.dingtalk_connected?'ok':''}">钉钉: ${st.dingtalk_connected?'在线':(st.dt_enabled?'重连中':'未启用')}</span>`,
+    `<span class="badge">学生: ${esc(loc.active_student_name||'-')} · 待完成 ${loc.pending_assignments||0}</span>`,
+    `<span class="badge">宠物: ${esc(loc.pet_name||'-')} (${loc.pet_coins||0}币)</span>`
+  ];
+  $("hdr-badges").innerHTML = badges.join("");
+  return !locked;
+}
+
+async function loadStudentsAndHomework() {
+  const sd = await api("/api/students");
+  const list = sd.students || [];
+  $("stu-switcher").innerHTML = list.map(s =>
+    `<button class="btn sm ${s.is_active?'':'sec'}" onclick="switchStudent(${s.slot})">${esc(s.name)} (${s.grade}年级)${s.is_active?' ✓':''}</button>`
+  ).join("");
+  const cur = list.find(s => s.is_active) || list[0];
+  if (cur) {
+    $("stu-name").value = cur.name || "";
+    $("stu-grade").value = cur.grade || 3;
+    $("stu-tb").value = cur.textbook_version || "";
+    $("stu-cam").checked = !!cur.camera_consent;
+  }
+
+  const ad = await api("/api/assignments");
+  const items = ad.assignments || [];
+  $("asg-list").innerHTML = items.length ? items.map(a => `
+    <div class="list-item">
+      <div>
+        <span class="pill ${a.completed?'done':''}">${esc(a.subject)}</span>
+        <strong style="margin-left:6px">${esc(a.content)}</strong>
+        <div class="muted">${esc(a.page_ref||'')} · ${esc(a.date_ymd||'')}</div>
+      </div>
+      <div>
+        ${a.completed ? '<span class="muted">已完成</span>' :
+          `<button class="btn sm" onclick="completeAssignment('${esc(a.id)}')">完成</button>`}
+      </div>
+    </div>`).join("") : `<div class="muted">今日暂无作业，可上方添加。</div>`;
+}
+
+async function switchStudent(slot) {
+  await api("/api/students", { method:"POST", body: JSON.stringify({ action:"switch", slot }) });
+  toast("已切换学生");
+  await refreshAll();
+}
+
+async function saveStudent() {
+  await api("/api/students", {
+    method:"POST",
+    body: JSON.stringify({
+      action:"update",
+      name: $("stu-name").value.trim(),
+      grade: parseInt($("stu-grade").value || "3", 10),
+      textbook_version: $("stu-tb").value.trim(),
+      camera_consent: $("stu-cam").checked
+    })
+  });
+  toast("学生档案已更新");
+  await refreshAll();
+}
+
+async function addAssignment() {
+  const content = $("asg-content").value.trim();
+  if (!content) return toast("请输入作业内容");
+  await api("/api/assignments", {
+    method:"POST",
+    body: JSON.stringify({
+      subject: $("asg-subj").value,
+      content,
+      page_ref: $("asg-page").value.trim()
+    })
+  });
+  $("asg-content").value = "";
+  $("asg-page").value = "";
+  toast("已添加作业");
+  await refreshAll();
+}
+
+async function completeAssignment(id) {
+  const r = await api(`/api/assignments/${encodeURIComponent(id)}/complete`, { method:"POST", body:"{}" });
+  toast(r.reply || "作业已完成");
+  await refreshAll();
+}
+
+async function clearAssignments() {
+  if (!confirm("确认清空当前学生的全部作业吗？")) return;
+  await api("/api/assignments", { method:"DELETE" });
+  toast("已清空作业");
+  await refreshAll();
+}
+
+async function loadDictationsAndRoutines() {
+  const dd = await api("/api/dictations");
+  const d = dd.active || {};
+  const words = (d.words || []).map((w, i) => `${i === d.current_index ? "👉" : ""}${esc(w.word)}`).join("、");
+  $("dict-status").innerHTML = d.word_count ?
+    `状态: <strong>${esc(d.status)}</strong> · ${esc(d.title||"")} (${(d.current_index||0)+1}/${d.word_count})<br>词表: ${words}` :
+    "当前没有进行中的听写。";
+
+  const rd = await api("/api/routines");
+  const rlist = rd.routines || [];
+  $("rtn-list").innerHTML = rlist.length ? rlist.map(r => `
+    <div class="list-item">
+      <div>
+        <strong>${esc(r.time_hhmm)} · ${esc(r.title)}</strong>
+        <div class="muted">${r.once_date ? "单次 " + esc(r.once_date) : "每周重复"} · ${r.enabled?"已启用":"已停用"}</div>
+      </div>
+      <button class="btn sm danger" onclick="deleteRoutine('${esc(r.id)}')">删除</button>
+    </div>`).join("") : `<div class="muted">暂无定时提醒。</div>`;
+}
+
+async function startDictation() {
+  const words = $("dict-words").value.trim();
+  if (!words) return toast("请输入听写词表");
+  const r = await api("/api/dictations", {
+    method:"POST",
+    body: JSON.stringify({
+      subject: $("dict-subj").value,
+      title: $("dict-title").value.trim() || "自主听写",
+      words
+    })
+  });
+  toast(r.reply || "听写已开始");
+  await loadDictationsAndRoutines();
+}
+
+async function ctrlDictation(cmd) {
+  const r = await api("/api/dictations", {
+    method:"POST",
+    body: JSON.stringify({ action: cmd === "complete" ? "complete" : "control", command: cmd })
+  });
+  toast(r.reply || "已执行");
+  await refreshAll();
+}
+
+async function createRoutine() {
+  const title = $("rtn-title").value.trim();
+  const time_hhmm = $("rtn-time").value;
+  if (!title || !time_hhmm) return toast("请填写提醒内容与时间");
+  const days_of_week = [...document.querySelectorAll("#rtn-days input:checked")].map(x => parseInt(x.value, 10));
+  await api("/api/routines", {
+    method:"POST",
+    body: JSON.stringify({ title, time_hhmm, days_of_week })
+  });
+  $("rtn-title").value = "";
+  toast("已添加定时提醒");
+  await loadDictationsAndRoutines();
+}
+
+async function deleteRoutine(id) {
+  await api(`/api/routines/${encodeURIComponent(id)}`, { method:"DELETE" });
+  toast("已删除提醒");
+  await loadDictationsAndRoutines();
+}
+
+async function loadPet() {
+  const p = await api("/api/pet");
+  $("btn-recall").style.display = p.is_runaway ? "inline-flex" : "none";
+  $("pet-info").innerHTML = `
+    <div class="row" style="justify-content:space-between">
+      <div><strong>${esc(p.pet_name)}</strong> <span class="pill">${esc(p.breed)} · Lv.${p.level||1}</span></div>
+      <div><strong>💰 ${p.coins||0} 宠粮币</strong> · 小窝 Lv.${p.habitat_lv||1}</div>
+    </div>
+    ${p.is_runaway ? '<div style="color:var(--red);font-weight:700;margin-top:6px">⚠️ 宠物离家出走了，请花费 100 宠粮币召回！</div>' : ''}
+    <div style="margin-top:10px">
+      <div class="muted">饱食度 ${p.hunger||0}/100</div>
+      <div class="bar-bg"><div class="bar-fg" style="width:${Math.min(100,p.hunger||0)}%"></div></div>
+      <div class="muted" style="margin-top:6px">开心值 ${p.happiness||0}/100</div>
+      <div class="bar-bg"><div class="bar-fg gold" style="width:${Math.min(100,p.happiness||0)}%"></div></div>
+    </div>
+    <div class="muted" style="margin-top:8px">${esc(p.last_event_text||"")}</div>`;
+}
+
+async function petAction(action, extra) {
+  const r = await api("/api/pet", { method:"POST", body: JSON.stringify(Object.assign({ action }, extra)) });
+  toast(r.reply || "已完成互动");
+  await refreshAll();
+}
+
+async function adoptPet() {
+  await api("/api/pet", {
+    method:"POST",
+    body: JSON.stringify({
+      action: "adopt",
+      breed_id: parseInt($("pet-breed").value, 10),
+      nickname: $("pet-nick").value.trim()
+    })
+  });
+  toast("宠物信息已更新");
+  await refreshAll();
+}
+
+async function loadConfig() {
+  const c = await api("/api/config");
+  $("cfg-mode").value = c.mode || "auto";
+  $("cfg-backend").value = c.backend_url || "";
+  $("cfg-llm-url").value = c.llm_base_url || "";
+  $("cfg-llm-key").value = c.llm_api_key || "";
+  $("cfg-llm-model").value = c.llm_model || "";
+  $("cfg-llm-vmodel").value = c.llm_vision_model || "";
+  $("cfg-tc-id").value = c.tc_secret_id || "";
+  $("cfg-tc-key").value = c.tc_secret_key || "";
+  $("cfg-tc-app").value = c.tc_app_id || "";
+  $("cfg-tc-vt").value = c.tc_voice_type || 101001;
+  $("cfg-dt-en").checked = !!c.dt_enabled;
+  $("cfg-dt-id").value = c.dt_client_id || "";
+  $("cfg-dt-sec").value = c.dt_client_secret || "";
+  $("cfg-dt-guard").value = c.dt_guardian_ids || "";
+  $("cfg-rt-url").value = c.rt_ws_url || "";
+  $("cfg-rt-key").value = c.rt_api_key || "";
+  $("cfg-rt-model").value = c.rt_model || "";
+  $("cfg-fb-cloud").checked = !!c.fallback_cloud;
+  $("cfg-desk-ok").checked = !!c.desk_chk_ok;
+  $("cfg-pin").value = c.web_pin || "";
+}
+
+function clearBackendUrl() {
+  $("cfg-backend").value = "";
+  toast("已清空地址，请点击保存设置生效");
+}
+
+function collectConfigPayload() {
+  return {
+    mode: $("cfg-mode").value,
+    backend_url: $("cfg-backend").value.trim(),
+    llm_base_url: $("cfg-llm-url").value.trim(),
+    llm_api_key: $("cfg-llm-key").value.trim(),
+    llm_model: $("cfg-llm-model").value.trim(),
+    llm_vision_model: $("cfg-llm-vmodel").value.trim(),
+    tc_secret_id: $("cfg-tc-id").value.trim(),
+    tc_secret_key: $("cfg-tc-key").value.trim(),
+    tc_app_id: $("cfg-tc-app").value.trim(),
+    tc_voice_type: parseInt($("cfg-tc-vt").value || "101001", 10),
+    dt_enabled: $("cfg-dt-en").checked,
+    dt_client_id: $("cfg-dt-id").value.trim(),
+    dt_client_secret: $("cfg-dt-sec").value.trim(),
+    dt_guardian_ids: $("cfg-dt-guard").value.trim(),
+    rt_ws_url: $("cfg-rt-url").value.trim(),
+    rt_api_key: $("cfg-rt-key").value.trim(),
+    rt_model: $("cfg-rt-model").value.trim(),
+    fallback_cloud: $("cfg-fb-cloud").checked,
+    desk_chk_ok: $("cfg-desk-ok").checked,
+    web_pin: $("cfg-pin").value.trim()
+  };
+}
+
+async function saveConfig() {
+  const payload = collectConfigPayload();
+  const r = await api("/api/config", { method:"POST", body: JSON.stringify(payload) });
+  if (!payload.web_pin.startsWith("****")) {
+    pin = payload.web_pin;
+    sessionStorage.setItem("yami_pin", pin);
+  }
+  toast(r.message || "设置已保存");
+  await refreshAll();
+}
+
+async function runTest(target) {
+  toast("正在测试 " + target + " ...");
+  const payload = Object.assign({ target }, collectConfigPayload());
+  const r = await api("/api/test", { method:"POST", body: JSON.stringify(payload) });
+  toast((r.ok ? "✅ " : "❌ ") + (r.message || ""));
+}
+
+async function exportBackup(download) {
+  const data = await api("/api/backup");
+  const txt = JSON.stringify(data, null, 2);
+  $("bak-json").value = txt;
+  if (download) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([txt], { type:"application/json" }));
+    a.download = "yami-family-backup.json";
+    a.click();
+    toast("已导出备份 JSON（无密钥）");
+  } else {
+    toast("已加载备份内容到预览框");
+  }
+}
+
+function loadBackupFile(inp) {
+  const f = inp.files && inp.files[0];
+  if (!f) return;
+  const rd = new FileReader();
+  rd.onload = () => { $("bak-json").value = rd.result || ""; };
+  rd.readAsText(f);
+}
+
+async function importBackup() {
+  const txt = $("bak-json").value.trim();
+  if (!txt) return toast("请先粘贴或选择备份 JSON");
+  const r = await api("/api/backup", { method:"POST", body: txt });
+  toast(r.message || "导入成功");
+  await refreshAll();
+}
+
+async function refreshAll() {
+  try {
+    const unlocked = await loadStatus();
+    if (!unlocked) return;
+    await Promise.all([
+      loadStudentsAndHomework(),
+      loadDictationsAndRoutines(),
+      loadPet(),
+      loadConfig()
+    ]);
+  } catch (e) {
+    toast(e.message || "加载失败");
+  }
+}
+
+refreshAll();
+</script>
+</body>
+</html>
