@@ -32,6 +32,9 @@ struct app_hello {
     atomic_int pending_right_tap;
     atomic_int pending_pair_update;
     char pending_pair_code[16];
+    atomic_int home_banner_dirty;
+    char pending_home_banner[64];
+    char home_banner[64];
     atomic_int pending_voice_state;
     atomic_int voice_dirty;
     atomic_int pending_volume;
@@ -178,7 +181,9 @@ static void render_ui(struct app_hello *s)
         char title[32];
         char sub[64];
         snprintf(title, sizeof(title), "你好，%s", stu_name);
-        if (s->pending_count > 0) {
+        if (s->home_banner[0] != '\0') {
+            snprintf(sub, sizeof(sub), "%s", s->home_banner);
+        } else if (s->pending_count > 0) {
             snprintf(sub, sizeof(sub), "今日 %d 项待完成作业", s->pending_count);
         } else {
             snprintf(sub, sizeof(sub), "今日作业全完成");
@@ -587,8 +592,17 @@ static void poll_keys_cb(esp_gsp_handle_t gsp, void *user_data)
         s->pet_show_tip = false;
         show_page(s, YAMI_PAGE_HERO);
     }
-    if (atomic_exchange(&s->names_dirty, 0) || atomic_exchange(&s->tasks_dirty, 0) ||
-        atomic_exchange(&s->hero_dirty, 0)) {
+    bool banner_changed = false;
+    if (atomic_exchange(&s->home_banner_dirty, 0)) {
+        portENTER_CRITICAL(&s_task_lock);
+        if (strcmp(s->home_banner, s->pending_home_banner) != 0) {
+            memcpy(s->home_banner, s->pending_home_banner, sizeof(s->home_banner));
+            banner_changed = true;
+        }
+        portEXIT_CRITICAL(&s_task_lock);
+    }
+    if (banner_changed || atomic_exchange(&s->names_dirty, 0) ||
+        atomic_exchange(&s->tasks_dirty, 0) || atomic_exchange(&s->hero_dirty, 0)) {
         render_ui(s);
     }
 
@@ -768,6 +782,18 @@ void app_hello_set_pairing_code(app_hello_handle_t handle, const char *formatted
     strlcpy(handle->pending_pair_code, formatted_code, sizeof(handle->pending_pair_code));
     portEXIT_CRITICAL(&s_task_lock);
     atomic_store(&handle->pending_pair_update, 1);
+}
+
+void app_hello_set_home_banner(app_hello_handle_t handle, const char *sub_override)
+{
+    if (!handle) {
+        return;
+    }
+    portENTER_CRITICAL(&s_task_lock);
+    strlcpy(handle->pending_home_banner, sub_override ? sub_override : "",
+            sizeof(handle->pending_home_banner));
+    portEXIT_CRITICAL(&s_task_lock);
+    atomic_store(&handle->home_banner_dirty, 1);
 }
 
 void app_hello_show_volume(app_hello_handle_t handle, int volume_percent)

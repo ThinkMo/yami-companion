@@ -12,7 +12,7 @@
 #include "nvs_flash.h"
 #include "ui_bundle.h"
 #include "yami_audio.h"
-#include "yami_net.h"
+#include "yami_runtime.h"
 
 #ifndef YAMI_BACKEND_URL
 #define YAMI_BACKEND_URL "http://yami.local:8000"
@@ -187,7 +187,7 @@ void app_main(void)
     }
 
     xTaskCreate(interact_poll_task, "yami_interact", 4096, NULL, 5, NULL);
-    yami_net_start(application.controller, YAMI_BACKEND_URL);
-    yami_audio_start(application.controller, YAMI_BACKEND_URL);
-    ESP_LOGI(TAG, "Yami Learning Companion ready (2-key Interaction Module + Wi-Fi + ES8311 voice loop enabled)");
+    ESP_ERROR_CHECK_WITHOUT_ABORT(yami_audio_start(application.controller, YAMI_BACKEND_URL));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(yami_runtime_start(application.controller, YAMI_BACKEND_URL));
+    ESP_LOGI(TAG, "Yami Learning Companion ready (2-key Interaction Module + Dual-Mode Runtime + ES8311 voice loop enabled)");
 }

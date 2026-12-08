@@ -51,6 +51,9 @@ uint8_t app_hello_get_page(app_hello_handle_t handle);
 /** Show the pairing page with the issued code. An empty string closes it after binding. */
 void app_hello_set_pairing_code(app_hello_handle_t handle, const char *formatted_code);
 
+/** Thread-safe Home sub_line banner override (e.g. LAN setup URL when unconfigured); pass ""/NULL to clear. */
+void app_hello_set_home_banner(app_hello_handle_t handle, const char *sub_override);
+
 /** Thread-safe toast of current speaker volume percentage (e.g. 82) on the sub_line. */
 void app_hello_show_volume(app_hello_handle_t handle, int volume_percent);
 
