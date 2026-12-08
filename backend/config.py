@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import secrets
+
+from pydantic import field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -9,8 +12,15 @@ class Settings(BaseSettings):
     family_id: str = "fam_a"  # Owner of the server-local DWS login
     pairing_code_ttl_seconds: int = 600
     session_ttl_seconds: int = 1800
-    jwt_secret: str = "yami-dev-jwt-secret-change-in-prod"
+    jwt_secret: str = ""
     jwt_ttl_seconds: int = 86400 * 14
+
+    @field_validator("jwt_secret")
+    @classmethod
+    def resolve_jwt_secret(cls, value: str) -> str:
+        if value.strip() in {"", "yami-dev-jwt-secret-change-in-prod", "change-me-to-a-long-random-secret-key"}:
+            return secrets.token_urlsafe(32)
+        return value
 
     # Deployment backend profile: auto | workbuddy | saas
     backend_profile: str = "auto"

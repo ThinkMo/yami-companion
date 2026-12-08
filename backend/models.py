@@ -110,6 +110,21 @@ class Device(Base):
     family: Mapped[Optional[Family]] = relationship(back_populates="devices")
 
 
+class WorkBuddyCameraRequest(Base):
+    __tablename__ = "workbuddy_camera_requests"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    family_id: Mapped[str] = mapped_column(ForeignKey("families.id", ondelete="CASCADE"))
+    student_id: Mapped[str] = mapped_column(ForeignKey("students.id", ondelete="CASCADE"), index=True)
+    device_id: Mapped[str] = mapped_column(ForeignKey("devices.id", ondelete="CASCADE"), index=True)
+    profile_epoch: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    image_bytes: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
+    mime_type: Mapped[Optional[str]] = mapped_column(String(32))
+    captured_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
 class PairingCode(Base):
     __tablename__ = "pairing_codes"
 
@@ -300,6 +315,7 @@ class Reminder(Base):
     scheduled_for: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="candidate")  # candidate | snoozed | delivered | displayed | cancelled | expired
+    delivery_device_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 

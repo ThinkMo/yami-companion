@@ -54,6 +54,8 @@ git clone https://github.com/ThinkMo/yami-companion.git && cd yami-companion && 
 > **WorkBuddy + Tencent Cloud Free Tier (Recommended)**: Open this repo in WorkBuddy and follow [skills/yami-tencent-setup/SKILL.md](./skills/yami-tencent-setup/SKILL.md) to activate 1M free Hunyuan LLM/Vision tokens + monthly free ASR/TTS, then run `python yami.py workbuddy` (auto-generates `.workbuddy/mcp.json` with 12 MCP tools covering homework, timetable, scheduled routines, unit exams, camera capture, and migration).
 > **Bidirectional Local ⇄ Cloud SaaS Migration**: `python yami.py export -o yami-family.json` and `python yami.py import yami-family.json` (or one-click in Guardian Web → Settings).
 
+For a household with multiple children, use `yami_list_students` and pass the chosen `student_id`. WorkBuddy camera capture requires S31 firmware that supports `camera_request_id` and a device switched to that child's profile. Withdrawing the child's camera consent clears their new previews under `.yami_run/camera_previews/` in the same installation. The Worker removes those previews after seven days. Files under `.yami_run/camera_tmp/` from earlier versions have no student ownership record and can be reviewed and removed manually.
+
 ### Option B: Full Local Setup with Docker (PostgreSQL 16 + Neo4j 5, macOS/Linux)
 
 ```bash
@@ -82,8 +84,12 @@ git clone https://github.com/ThinkMo/yami-companion.git && cd yami-companion && 
 
 ### Prerequisites
 - Hardware: **ESP-Mosaico S31** board + USB-C data cable
-- Toolchain: [ESP-IDF v5.3+](https://docs.espressif.com/projects/esp-idf/en/latest/esp32s3/get-started/) (auto-detected from `$IDF_PATH` or `~/esp/esp-idf`)
+- Toolchain: ESP-IDF 6.2+ with ESP32-S31 support. Activate its environment before building.
 - Ensure your host machine and ESP-Mosaico are on the **same Wi-Fi LAN** (`yami_up.sh` binds `0.0.0.0:8000` by default)
+
+The script stages the repository's `firmware/yami` project against a pinned ESP-Mosaico SDK checkout and builds the application and its matching UI bundle. The first build needs access to GitHub and the Espressif component registry. Set `YAMI_MOSAICO_VIBE_DIR` to use an existing checkout at the pinned revision.
+
+Update both the application and UI bundle on existing devices to enable task pagination and confirmation after a timer ends.
 
 ### One-Command Build & Flash
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   Award,
   BookMarked,
@@ -34,6 +34,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { apiFetch, type GrowthAnalytics } from "@/lib/api";
+import { useGuardianData } from "@/lib/useGuardianData";
 import { cn } from "@/lib/utils";
 
 interface GrowthViewProps {
@@ -46,6 +47,22 @@ interface GrowthViewProps {
 }
 
 const SUBJECT_NAMES = ["语文", "数学", "英语", "科学"];
+
+interface LearningMemory {
+  id: string;
+  summary?: string;
+  content?: string;
+  category?: string;
+  created_at?: string;
+}
+
+interface Conversation {
+  id: string;
+  user_text?: string;
+  assistant_text?: string;
+  skill_name?: string;
+  created_at?: string;
+}
 
 function statusBadgeVariant(status: string): "success" | "accent" | "warning" | "secondary" {
   if (status === "mastered") return "success";
@@ -84,52 +101,24 @@ export function GrowthView({
   const [praiseSaving, setPraiseSaving] = useState(false);
 
   // Memories & Conversations
-  const [memories, setMemories] = useState<
-    Array<{ id: string; summary?: string; content?: string; category?: string; created_at?: string }>
-  >([]);
   const [convDay, setConvDay] = useState("");
-  const [conversations, setConversations] = useState<
-    Array<{
-      id: string;
-      user_text?: string;
-      assistant_text?: string;
-      skill_name?: string;
-      created_at?: string;
-    }>
-  >([]);
-
-  async function loadMemories() {
-    if (!studentId) return;
-    try {
-      const rows = await apiFetch<typeof memories>(`/v1/guardian/students/${studentId}/memories`);
-      setMemories(Array.isArray(rows) ? rows : []);
-    } catch {
-      setMemories([]);
-    }
-  }
-
-  async function loadConversations(dayFilter = convDay) {
-    if (!studentId) return;
-    try {
-      const qs = dayFilter ? `?day=${encodeURIComponent(dayFilter)}` : "";
-      const rows = await apiFetch<typeof conversations>(
-        `/v1/guardian/students/${studentId}/conversations${qs}`
-      );
-      setConversations(Array.isArray(rows) ? rows : []);
-    } catch {
-      setConversations([]);
-    }
-  }
-
-  useEffect(() => {
-    loadMemories();
-    loadConversations(convDay);
-  }, [studentId, convDay]);
+  const [conversationRevision, setConversationRevision] = useState(0);
+  const loadMemories = useCallback((signal: AbortSignal) => (
+    apiFetch<LearningMemory[]>(`/v1/guardian/students/${studentId}/memories`, { signal })
+  ), [studentId]);
+  const loadConversations = useCallback((signal: AbortSignal) => {
+    const qs = convDay ? `?day=${encodeURIComponent(convDay)}` : "";
+    return apiFetch<Conversation[]>(`/v1/guardian/students/${studentId}/conversations${qs}`, { signal });
+  }, [studentId, convDay, conversationRevision]);
+  const memoryData = useGuardianData(loadMemories);
+  const conversationData = useGuardianData(loadConversations);
+  const memories = Array.isArray(memoryData.data) ? memoryData.data : [];
+  const conversations = Array.isArray(conversationData.data) ? conversationData.data : [];
 
   async function deleteMemory(memId: string) {
     try {
       await apiFetch(`/v1/guardian/students/${studentId}/memories/${memId}`, { method: "DELETE" });
-      setMemories((prev) => prev.filter((m) => m.id !== memId));
+      await memoryData.refresh();
       onToast("已删除该条学习记忆");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "删除失败", "err");
@@ -140,7 +129,7 @@ export function GrowthView({
     if (!window.confirm("确定清空该孩子的历史语音对话记录？")) return;
     try {
       await apiFetch(`/v1/guardian/students/${studentId}/conversations`, { method: "DELETE" });
-      setConversations([]);
+      setConversationRevision((revision) => revision + 1);
       onToast("已清空语音对话记录");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "清空失败", "err");
@@ -371,6 +360,9 @@ export function GrowthView({
                     <Badge variant="secondary">{p.teacher_name || p.subject || "老师"}</Badge>
                   </div>
                   <p className="text-xs text-muted-foreground leading-relaxed">{p.content}</p>
+                  {(p.date || p.source) && (
+                    <p className="text-xs text-muted-foreground">{[p.date, p.source].filter(Boolean).join(" · ")}</p>
+                  )}
                 </div>
               ))
             )}

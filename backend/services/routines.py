@@ -8,9 +8,8 @@ import uuid
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from backend.models import ScheduledRoutine, Student
+from backend.models import Reminder, ScheduledRoutine, Student
 from backend.reminders.service import dispatch_parent_dingtalk_alert, schedule_or_reschedule_reminder
-from backend.services.camera_tool import camera_broker, resolve_device_for_student
 from backend.services.study_calendar import as_utc, family_zone
 
 
@@ -127,6 +126,8 @@ def update_routine(
     for bfield in ("notify_dingtalk", "notify_mosaico", "enabled"):
         if bfield in patch and patch[bfield] is not None:
             setattr(row, bfield, bool(patch[bfield]))
+    if patch.get("enabled") is False or patch.get("notify_mosaico") is False:
+        _cancel_device_reminders(db, row)
     db.commit()
     return routine_to_dict(row)
 
@@ -135,9 +136,18 @@ def delete_routine(db: Session, *, family_id: str, routine_id: str) -> bool:
     row = db.get(ScheduledRoutine, routine_id)
     if row is None or row.family_id != family_id:
         raise PermissionError("routine_not_found")
+    _cancel_device_reminders(db, row)
     db.delete(row)
     db.commit()
     return True
+
+
+def _cancel_device_reminders(db: Session, routine: ScheduledRoutine) -> None:
+    db.execute(update(Reminder).where(
+        Reminder.family_id == routine.family_id,
+        Reminder.idempotency_key.startswith(f"routine:{routine.id}:", autoescape=True),
+        Reminder.status.in_(("candidate", "snoozed")),
+    ).values(status="cancelled"))
 
 
 def evaluate_due_routines(db: Session, *, now: Optional[datetime] = None) -> dict[str, int]:
@@ -146,7 +156,7 @@ def evaluate_due_routines(db: Session, *, now: Optional[datetime] = None) -> dic
     rows = list(db.scalars(select(ScheduledRoutine).where(ScheduledRoutine.enabled.is_(True))))
     fired = 0
     dingtalk_sent = 0
-    mosaico_sent = 0
+    mosaico_queued = 0
 
     for r in rows:
         tz = family_zone(db, r.family_id)
@@ -187,13 +197,30 @@ def evaluate_due_routines(db: Session, *, now: Optional[datetime] = None) -> dic
             continue
         if r.once_date:
             r.enabled = False
+        if r.notify_mosaico:
+            target_sid = r.student_id
+            if not target_sid:
+                students = list(db.scalars(select(Student.id).where(Student.family_id == r.family_id).limit(2)))
+                target_sid = students[0] if len(students) == 1 else None
+            if target_sid:
+                schedule_or_reschedule_reminder(
+                    db,
+                    idempotency_key=f"routine:{r.id}:{today_iso}",
+                    family_id=r.family_id,
+                    student_id=target_sid,
+                    kind="check",
+                    anchor_label=(r.spoken_text or r.title)[:128],
+                    scheduled_for=now_utc,
+                    commit=False,
+                )
+                mosaico_queued += 1
         db.commit()
         fired += 1
 
         # Channel 1: DingTalk family webhook notification
         if r.notify_dingtalk:
             try:
-                dispatch_parent_dingtalk_alert(
+                notification = dispatch_parent_dingtalk_alert(
                     db,
                     family_id=r.family_id,
                     event_key=f"routine:{r.id}:{today_iso}",
@@ -201,41 +228,10 @@ def evaluate_due_routines(db: Session, *, now: Optional[datetime] = None) -> dic
                     summary=f"定时提醒（{r.time_hhmm}）：{r.title}",
                     now=now_utc,
                 )
-                dingtalk_sent += 1
+                dingtalk_sent += int(notification.status == "sent")
             except Exception:
                 pass
 
-        # Channel 2: Mosaico voice broadcast (live WS push + Reminder record)
-        if r.notify_mosaico:
-            target_sid = r.student_id
-            if not target_sid:
-                first_stu = db.scalar(
-                    select(Student).where(Student.family_id == r.family_id).order_by(Student.created_at.asc())
-                )
-                target_sid = first_stu.id if first_stu else None
-            if target_sid:
-                try:
-                    schedule_or_reschedule_reminder(
-                        db,
-                        idempotency_key=f"routine:{r.id}:{today_iso}",
-                        family_id=r.family_id,
-                        student_id=target_sid,
-                        kind="check",
-                        anchor_label=r.spoken_text or r.title,
-                        scheduled_for=now_utc,
-                    )
-                    dev = resolve_device_for_student(db, r.family_id, target_sid)
-                    if dev is not None:
-                        pusher = camera_broker._ws_pushers.get(dev.hardware_uid)
-                        if pusher is not None:
-                            pusher({
-                                "type": "announce",
-                                "routine_id": r.id,
-                                "title": r.title,
-                                "spoken_text": r.spoken_text or f"提醒一下：{r.title}",
-                            })
-                    mosaico_sent += 1
-                except Exception:
-                    pass
-
-    return {"fired": fired, "dingtalk_sent": dingtalk_sent, "mosaico_sent": mosaico_sent}
+    # The worker queues reminders; the device records playback separately.
+    return {"fired": fired, "dingtalk_sent": dingtalk_sent, "mosaico_sent": 0,
+            "mosaico_dispatched": 0, "mosaico_queued": mosaico_queued}

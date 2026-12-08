@@ -1,28 +1,71 @@
 from __future__ import annotations
 
 from datetime import datetime, time as dt_time, timedelta, timezone
-from difflib import SequenceMatcher
 import re
 from typing import Optional
+import unicodedata
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from backend.models import Assignment, AssignmentRevision, Reminder
+from backend.models import Assignment, AssignmentRevision, Reminder, Student
+from backend.services.assignments import assignment_day_and_body, resolve_assignment_local_date
 from backend.services.study_calendar import as_utc, family_zone, local_day
 
 
+_PAGE = re.compile(r"第?\s*(\d+(?:-\d+)?)\s*页|(?<![a-z0-9])p\.?\s*(\d+(?:-\d+)?)(?![a-z0-9])")
+
+
+def _normalize_characters(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text or "").strip().lower()
+    return re.sub(r"\s*[-–—−]\s*", "-", text)
+
+
 def normalize_task_text(text: str) -> str:
-    """Normalize Chinese/ASCII homework phrasing for cross-channel dedup (e.g. 第42页 == P42)."""
-    s = (text or "").strip().lower()
-    # Unify Chinese page expressions: "第 42 页" / "42页" / "p.42" / "P 42" -> "p42"
-    s = re.sub(r"第\s*(\d+)\s*页", r"p\1", s)
-    s = re.sub(r"(\d+)\s*页", r"p\1", s)
-    s = re.sub(r"\bp[\.\s]*(\d+)", r"p\1", s)
-    # Strip punctuation and whitespace
-    s = re.sub(r"[\s,，。．.、;；:：!！?？\-–—~～\(\)（）\[\]【】《》\"'“”‘’]+", "", s)
-    return s
+    """Normalize formatting while keeping the separators that distinguish exercises."""
+    text = _normalize_characters(text)
+    text = re.sub(r"第\s*(?=\d+-\d+\s*题)", "", text)
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"(?<![a-z0-9]) | (?![a-z0-9])", "", text)
+    return text.rstrip("。.!！")
+
+
+def _task_identity(
+    content: str, subject: str, page_ref: Optional[str], item_range: Optional[str],
+) -> tuple[tuple[str, str, str], Optional[str]]:
+    body = _normalize_characters(content)
+    body = re.sub(rf"^{re.escape(subject.lower())}\s*:\s*", "", body)
+    page = normalize_task_text(page_ref or "")
+    page_label = _PAGE.fullmatch(page)
+    if page_label:
+        page = f"p{page_label.group(1) or page_label.group(2)}"
+
+    page_position = None
+    pages = list(_PAGE.finditer(body))
+    if len(pages) == 1:
+        match = pages[0]
+        embedded_page = f"p{match.group(1) or match.group(2)}"
+        if not page or page == embedded_page:
+            page = embedded_page
+            page_position = normalize_task_text(body[:match.start()])
+            body = body[:match.start()] + " " + body[match.end():]
+
+    body = normalize_task_text(body)
+    items = normalize_task_text(item_range or "")
+    if items and re.search(rf"(?<![a-z0-9]){re.escape(items)}(?![a-z0-9])", body):
+        items = ""
+    return (body, page, items), page_position
+
+
+def lock_student_assignment_writes(db: Session, family_id: str, student_id: str) -> None:
+    """Serialize assignment lookup and write through the caller's transaction."""
+    filters = (Student.id == student_id, Student.family_id == family_id)
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite has no row locks. Acquire its write lock before looking up assignments.
+        db.execute(update(Student).where(*filters).values(name=Student.name).execution_options(synchronize_session=False))
+    else:
+        db.execute(select(Student.id).where(*filters).with_for_update())
 
 
 def compute_local_due_at(
@@ -61,13 +104,14 @@ def find_same_day_duplicate(
     content: str,
     published_at: datetime,
     page_ref: Optional[str] = None,
+    item_range: Optional[str] = None,
     candidates: Optional[list[Assignment]] = None,
 ) -> Optional[Assignment]:
     """Find a semantically duplicate assignment strictly within the SAME local study_day."""
     tz = family_zone(db, family_id)
-    target_day = local_day(published_at, tz)
-    norm_new = normalize_task_text(f"{page_ref or ''} {content}")
-    if not norm_new:
+    target_day, body = assignment_day_and_body(content, local_day(published_at, tz))
+    identity, page_position = _task_identity(body, subject, page_ref, item_range)
+    if not any(identity):
         return None
 
     rows = candidates
@@ -78,24 +122,20 @@ def find_same_day_duplicate(
                     Assignment.family_id == family_id,
                     Assignment.student_id == student_id,
                     Assignment.subject == subject,
-                )
+                ).order_by(Assignment.published_at, Assignment.id)
             )
         )
 
     for row in rows:
-        if row.subject != subject:
+        if (row.family_id, row.student_id, row.subject) != (family_id, student_id, subject):
             continue
-        if local_day(row.published_at, tz) != target_day:
+        study_day, row_body = assignment_day_and_body(row.content, local_day(row.published_at, tz))
+        if study_day != target_day:
             continue
-        norm_old = normalize_task_text(f"{row.page_ref or ''} {row.content}")
-        if not norm_old:
+        row_identity, row_position = _task_identity(row_body, row.subject, row.page_ref, row.item_range)
+        if row_identity != identity:
             continue
-        if norm_new == norm_old:
-            return row
-        if len(norm_new) >= 4 and len(norm_old) >= 4:
-            if norm_new in norm_old or norm_old in norm_new:
-                return row
-        if SequenceMatcher(None, norm_new, norm_old).ratio() >= 0.78:
+        if page_position is None or row_position is None or page_position == row_position:
             return row
     return None
 
@@ -114,8 +154,9 @@ def revise_same_day_assignment(
     commit: bool = False,
 ) -> Optional[Assignment]:
     """Apply a teacher correction to an existing same-day assignment of the same subject."""
+    lock_student_assignment_writes(db, family_id, student_id)
     tz = family_zone(db, family_id)
-    target_day = local_day(published_at, tz)
+    target_day = resolve_assignment_local_date(published_at, new_content, zone=tz)
     rows = list(
         db.scalars(
             select(Assignment)
@@ -127,7 +168,10 @@ def revise_same_day_assignment(
             .order_by(Assignment.published_at.desc())
         )
     )
-    target = next((r for r in rows if local_day(r.published_at, tz) == target_day), None)
+    target = next(
+        (r for r in rows if resolve_assignment_local_date(r.published_at, r.content, zone=tz) == target_day),
+        None,
+    )
     if target is None:
         return None
 
@@ -181,6 +225,7 @@ def upsert_learning_task(
     published_at: Optional[datetime] = None,
     needs_parent_confirm: bool = False,
     unclear_reason: Optional[str] = None,
+    infer_due_at: bool = True,
     commit: bool = True,
 ) -> tuple[Assignment, bool]:
     """Unified cross-channel learning task creator with same-study-day semantic deduplication.
@@ -191,8 +236,9 @@ def upsert_learning_task(
     now = as_utc(published_at or datetime.now(timezone.utc))
     clean_subj = (subject or "数学").strip()[:16]
     clean_content = (content or "").strip()
-    clean_pref = (page_ref or "").strip()[:32] or None
+    clean_pref = (page_ref or "").strip()[:64] or None
 
+    lock_student_assignment_writes(db, family_id, student_id)
     dup = find_same_day_duplicate(
         db,
         family_id=family_id,
@@ -203,10 +249,15 @@ def upsert_learning_task(
         page_ref=clean_pref,
     )
     if dup is not None:
+        if commit:
+            db.commit()
         return dup, False
 
     smode = submission_mode if submission_mode in ("paper_next_day", "dingtalk_online", "photo_upload", "none", "unknown") else "paper_next_day"
-    due_at = compute_local_due_at(db, family_id, published_at=now, submission_mode=smode, content=clean_content)
+    due_at = (
+        compute_local_due_at(db, family_id, published_at=now, submission_mode=smode, content=clean_content)
+        if infer_due_at else None
+    )
     asg_id = f"asg_{uuid.uuid4().hex[:12]}"
     msg_id = f"tsk_{asg_id}"
     asg = Assignment(
@@ -226,7 +277,7 @@ def upsert_learning_task(
         version=1,
         needs_parent_confirm=needs_parent_confirm,
         unclear_reason=unclear_reason,
-        expires_at=due_at + timedelta(days=7),
+        expires_at=(due_at or now) + timedelta(days=7),
     )
     db.add(asg)
     db.flush()

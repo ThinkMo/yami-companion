@@ -10,12 +10,13 @@ import urllib.request
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.models import Assignment, Family, ParentNotification, Reminder
 from backend.services.assignments import resolve_submission_status
+from backend.services.study_calendar import family_zone
 
 UTC8 = timezone(timedelta(hours=8))
 
@@ -63,6 +64,7 @@ def schedule_or_reschedule_reminder(
     scheduled_for: datetime,
     ttl_minutes: int = 45,
     assignment_id: Optional[str] = None,
+    commit: bool = True,
 ) -> tuple[Reminder, str]:
     """
     Create or reschedule a reminder using the same idempotency_key so snoozes/updates
@@ -77,16 +79,21 @@ def schedule_or_reschedule_reminder(
 
     existing = db.scalar(select(Reminder).where(Reminder.idempotency_key == idempotency_key))
     expires_at = scheduled_for + timedelta(minutes=ttl_minutes)
+    local_ts = _as_utc(scheduled_for).astimezone(family_zone(db, family_id)).strftime("%H:%M")
     if existing is not None:
+        if (existing.family_id, existing.student_id) != (family_id, student_id):
+            raise PermissionError("reminder_outside_student_scope")
         existing.scheduled_for = scheduled_for
         existing.expires_at = expires_at
         existing.assignment_version = asg_ver
         existing.anchor_label = anchor_label
         if existing.status in ("candidate", "snoozed"):
             existing.status = "snoozed"
-        db.commit()
-        db.refresh(existing)
-        local_ts = _as_utc(scheduled_for).astimezone(UTC8).strftime("%H:%M")
+        if commit:
+            db.commit()
+            db.refresh(existing)
+        else:
+            db.flush()
         return existing, f"改到 {local_ts} 提醒你{anchor_label}，对吗？"
 
     rem = Reminder(
@@ -103,9 +110,11 @@ def schedule_or_reschedule_reminder(
         status="candidate",
     )
     db.add(rem)
-    db.commit()
-    db.refresh(rem)
-    local_ts = _as_utc(scheduled_for).astimezone(UTC8).strftime("%H:%M")
+    if commit:
+        db.commit()
+        db.refresh(rem)
+    else:
+        db.flush()
     return rem, f"好，{local_ts} 提醒你{anchor_label}，对吗？"
 
 
@@ -199,6 +208,45 @@ def ack_reminder_delivered(
         db.commit()
         db.refresh(rem)
     return rem
+
+
+def claim_device_reminder(
+    db: Session, *, family_id: str, student_id: str, device_id: str, now: datetime,
+) -> Optional[DeliveryDecision]:
+    claimable = (
+        Reminder.family_id == family_id,
+        Reminder.student_id == student_id,
+        Reminder.status.in_(("candidate", "snoozed")),
+        Reminder.scheduled_for <= now,
+        Reminder.expires_at > now,
+        or_(Reminder.delivery_device_id.is_(None), Reminder.delivery_device_id == device_id),
+    )
+    reminder_ids = list(db.scalars(
+        select(Reminder.id).where(*claimable).order_by(Reminder.scheduled_for, Reminder.id)
+    ))
+    for reminder_id in reminder_ids:
+        decision = evaluate_reminder_delivery(db, reminder_id=reminder_id, current_student_id=student_id, now=now)
+        if not decision.deliver:
+            continue
+        result = db.execute(update(Reminder).where(Reminder.id == reminder_id, *claimable)
+                            .values(delivery_device_id=device_id).execution_options(synchronize_session="fetch"))
+        db.commit()
+        if result.rowcount:
+            return decision
+    return None
+
+
+def confirm_device_reminder_played(
+    db: Session, *, family_id: str, device_id: str, reminder_id: str, now: datetime,
+) -> bool:
+    ownership = (Reminder.id == reminder_id, Reminder.family_id == family_id,
+                 Reminder.delivery_device_id == device_id)
+    result = db.execute(update(Reminder).where(*ownership, Reminder.status.in_(("candidate", "snoozed")))
+                        .values(status="delivered", delivered_at=now))
+    db.commit()
+    return bool(result.rowcount) or db.scalar(select(Reminder.id).where(
+        *ownership, Reminder.status == "delivered"
+    )) is not None
 
 
 def dispatch_parent_dingtalk_alert(

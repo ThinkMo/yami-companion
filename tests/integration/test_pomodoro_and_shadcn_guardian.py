@@ -19,6 +19,54 @@ def test_guardian_shadcn_bundle_served_with_assets(client):
         assert ar.status_code == 200 and len(ar.content) > 100
 
 
+def test_device_completion_requires_selected_assignment(client):
+    client.post("/v1/guardian/dev/seed-demo").raise_for_status()
+    path = "/v1/guardian/students/stu_he"
+    pet = client.get(f"{path}/pet").json()["pet"]
+    before = client.get(f"{path}/today").json()["assignments"]
+    for payload, status in (({"assignment_id": "deleted-assignment"}, 404), ({}, 422)):
+        res = client.post("/v1/devices/assignments/complete", json=payload)
+        assert res.status_code == status
+    assert client.get(f"{path}/today").json()["assignments"] == before
+    assert client.get(f"{path}/pet").json()["pet"]["coins"] == pet["coins"]
+
+
+def test_profile_sync_keeps_five_pending_assignments_selectable(client):
+    for i in range(5):
+        client.post("/v1/guardian/students/stu_he/assignments", json={
+            "subject": "数学", "content": f"练习册第 {20 + i} 页",
+        }).raise_for_status()
+    profile = client.get("/v1/devices/profile-sync").json()
+    assert profile["cnt"] == "5"
+    assert len({profile[f"aid{i}"] for i in range(5)}) == 5
+    assert all(profile[f"t{i}"] for i in range(5))
+
+    for i in range(5, 9):
+        client.post("/v1/guardian/students/stu_he/assignments", json={
+            "subject": "数学", "content": f"练习册第 {20 + i} 页",
+        }).raise_for_status()
+    first = client.get("/v1/devices/profile-sync").json()
+    second = client.get("/v1/devices/profile-sync", params={"task_page": 1}).json()
+    assert first["cnt"] == second["cnt"] == "9"
+    assert first["task_pages"] == second["task_pages"] == "2"
+    assert second["task_page"] == "1"
+    assert len({first[f"aid{i}"] for i in range(7)} | {second["aid0"], second["aid1"]}) == 9
+    assert second["aid2"] == ""
+
+
+def test_offline_pomodoro_reports_failure(client, db_session):
+    client.get("/v1/devices/profile-sync").raise_for_status()
+    result = YamiAgentHarness()._execute_tool(
+        db_session,
+        family_id="fam_a",
+        student_id="stu_he",
+        name="start_assignment_pomodoro",
+        arguments={"subject": "语文", "minutes": 5},
+    )
+    assert result["started"] is False
+    assert result["pushed_to_device"] is False
+
+
 def test_device_complete_assignment_no_proof_and_pomodoro_push(client, db_session, monkeypatch):
     client.post("/v1/guardian/dev/seed-demo")
     headers = {"X-Family-Id": "fam_a"}

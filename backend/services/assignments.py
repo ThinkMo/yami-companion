@@ -7,9 +7,17 @@ from typing import Optional
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from backend.learning.dictation import get_pending_dictation
 from backend.models import Assignment, DingTalkSyncState, PetProfile, Student
 from backend.services.study_calendar import as_utc, family_zone, local_day
 from backend.schemas import AssignmentOut, StudentAssignmentsOut
+
+
+_ASSIGNMENT_DATE_LABEL = re.compile(
+    r"^(?:(?P<prefix>【[^】]*】)\s*)?(?:(?P<year>\d{4})\s*[年\-/.]\s*)?"
+    r"(?P<month>\d{1,2})\s*[月\-/.]\s*(?P<day>\d{1,2})"
+    r"(?:\s*[日号]|(?!\d|\s*(?:题|[-/.]\s*\d)))"
+)
 
 
 def utcnow() -> datetime:
@@ -34,29 +42,31 @@ def resolve_assignment_local_date(
     ref_utc = reference_now or utcnow()
     zone = zone or timezone(-timedelta(minutes=tz_offset_min))
     published_day = local_day(published_at or ref_utc, zone)
+    return assignment_day_and_body(content, published_day)[0]
 
+
+def assignment_day_and_body(content: str, published_day: date) -> tuple[date, str]:
+    """Return the study day and the content following a valid date label."""
     text = (content or "").strip()
-    m = re.match(
-        r"^\s*(?:【[^】]*】\s*)?(?:(\d{4})\s*[年\-/.]\s*)?(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*[日号]?",
-        text,
-    )
+    m = _ASSIGNMENT_DATE_LABEL.match(text)
     if m:
-        y = int(m.group(1)) if m.group(1) else published_day.year
-        mo, dy = int(m.group(2)), int(m.group(3))
+        body = (m["prefix"] or "") + text[m.end():].lstrip(" \t：:，,、")
+        y = int(m["year"]) if m["year"] else published_day.year
+        mo, dy = int(m["month"]), int(m["day"])
         try:
-            if m.group(1):
-                return date(y, mo, dy)
+            if m["year"]:
+                return date(y, mo, dy), body
             candidates = []
             for year in (y - 1, y, y + 1):
                 try:
                     candidates.append(date(year, mo, dy))
                 except ValueError:
                     continue
-            return min(candidates, key=lambda d: abs((d - published_day).days))
+            return min(candidates, key=lambda d: abs((d - published_day).days)), body
         except ValueError:
             pass
 
-    return published_day
+    return published_day, text
 
 
 def resolve_submission_status(assignment: Assignment) -> str:
@@ -175,6 +185,8 @@ def route_voice_assignment_query(
 ) -> tuple[str, str, str, list[AssignmentOut], Optional[str]]:
     """Structured voice routing for '今天有什么作业', '数学做哪一页', '接下来做什么'."""
     text = utterance.strip()
+    dictation = get_pending_dictation(db, student_id=student_id, family_id=family_id, now=now)
+    dictation_note = f"还有1项{dictation.subject}听写待完成。" if dictation else ""
     target_subject: Optional[str] = None
     for subj in ("数学", "语文", "英语"):
         if subj in text:
@@ -190,11 +202,12 @@ def route_voice_assignment_query(
         intent = "query_next"
         data = _load_voice_assignments()
         pending = [a for a in data.assignments if not a.completed and a.subject != "家校通知"]
-        if not pending:
-            spoken = "今天的作业都已经标记写完啦，看看有没有待交的事项。"
-        else:
+        if pending:
             subjects = "、".join(a.subject for a in pending)
-            spoken = f"现在还有{subjects}没写完，你想先做哪一科？"
+            next_prompt = f"。{dictation_note}你想先做哪一项？" if dictation_note else "，你想先做哪一科？"
+            spoken = f"现在还有{subjects}没写完{next_prompt}"
+        else:
+            spoken = dictation_note or "今天的作业都已经标记写完啦，看看有没有待交的事项。"
         if data.stale_warning:
             spoken = f"{data.stale_warning}。{spoken}"
         return intent, spoken, "接下来做什么", pending, data.stale_warning
@@ -202,8 +215,9 @@ def route_voice_assignment_query(
     if target_subject:
         intent = "query_subject"
         data = _load_voice_assignments(target_subject)
+        pending_note = dictation_note if dictation and dictation.subject == target_subject else ""
         if not data.assignments:
-            spoken = f"今天还没有同步到{target_subject}作业。"
+            spoken = pending_note or f"今天还没有同步到{target_subject}作业。"
         else:
             parts = []
             for a in data.assignments:
@@ -211,7 +225,7 @@ def route_voice_assignment_query(
                 if a.needs_parent_confirm:
                     detail += "（有待确认项）"
                 parts.append(detail)
-            spoken = f"{target_subject}是：{'；'.join(parts)}。"
+            spoken = f"{target_subject}是：{'；'.join(parts)}。{pending_note}"
         if data.stale_warning:
             spoken = f"{data.stale_warning}。{spoken}"
         return intent, spoken, f"{target_subject}作业", data.assignments, data.stale_warning
@@ -220,13 +234,13 @@ def route_voice_assignment_query(
     data = _load_voice_assignments()
     hw_only = [a for a in data.assignments if a.subject != "家校通知"]
     if not hw_only:
-        spoken = "今天还没有同步到作业。"
+        spoken = dictation_note or "今天还没有同步到作业。"
     else:
         items = []
         for a in hw_only:
             detail = " ".join(x for x in (a.page_ref, a.item_range) if x) or a.content
             items.append(f"{a.subject}{detail}")
-        spoken = f"今天有{len(hw_only)}项作业：{'；'.join(items)}。你想先做哪一科？"
+        spoken = f"今天有{len(hw_only)}项作业：{'；'.join(items)}。{dictation_note}你想先做哪一科？"
     if data.stale_warning:
         spoken = f"{data.stale_warning}。{spoken}"
     return intent, spoken, "今天的作业", hw_only, data.stale_warning

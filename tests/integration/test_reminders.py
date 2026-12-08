@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from backend.models import Assignment, Family
+from backend.models import Assignment, Device, Family, Reminder
 from backend.reminders.service import (
     ack_reminder_delivered,
     dispatch_parent_dingtalk_alert,
@@ -11,6 +11,46 @@ from backend.reminders.service import (
 )
 from backend.schemas import DingTalkBatchIn, DingTalkMessageIn
 from backend.services.dingtalk_sync import ingest_dingtalk_batch
+
+
+def test_device_claims_spoken_reminder_and_receipts_playback(client, db_session, monkeypatch):
+    from backend.api import main as api_main
+
+    now = datetime.now(timezone.utc)
+    db_session.get(Family, "fam_a").quiet_end_hour = 0
+    db_session.get(Family, "fam_a").quiet_start_hour = 0
+    db_session.get(Family, "fam_a").quiet_start_minute = 0
+    db_session.get(Family, "fam_a").quiet_end_minute = 0
+    for i in (1, 2):
+        db_session.add(Device(id=f"rem-device-{i}", family_id="fam_a", hardware_uid=f"rem-hw-{i}",
+                              device_token=f"rem-token-{i}", active_student_id="stu_he"))
+    db_session.commit()
+    reminder, _ = schedule_or_reschedule_reminder(
+        db_session, idempotency_key="rem:audio-test", family_id="fam_a", student_id="stu_he",
+        kind="check", anchor_label="检查数学有没有漏题", scheduled_for=now - timedelta(seconds=1),
+    )
+    pcm = b"\x01\x00" * 320
+    monkeypatch.setattr(api_main, "_synthesize_reminder_pcm", lambda text: pcm, raising=False)
+    first = {"X-Device-Token": "rem-token-1"}
+    second = {"X-Device-Token": "rem-token-2"}
+    claim = "/v1/devices/reminders/claim"
+    assert client.post(claim, params={"slot": 1}, headers=first).status_code == 204
+    result = client.post(claim, params={"slot": 0}, headers=first)
+    assert result.status_code == 200 and result.content == pcm
+    assert result.headers["x-yami-reminder-id"] == reminder.id
+    db_session.expire_all()
+    assert db_session.get(Reminder, reminder.id).status == "candidate"
+    assert client.post(claim, params={"slot": 0}, headers=second).status_code == 204
+    receipt = f"/v1/devices/reminders/{reminder.id}/played"
+    assert client.post(receipt, headers=second).status_code == 404
+    assert client.post(receipt, headers=first).status_code == 204
+    db_session.expire_all()
+    original = db_session.get(Reminder, reminder.id).delivered_at
+    assert original is not None
+    assert client.post(receipt, headers=first).status_code == 204
+    db_session.expire_all()
+    assert db_session.get(Reminder, reminder.id).delivered_at == original
+    assert client.post(claim, params={"slot": 0}, headers=first).status_code == 204
 
 
 def test_reminder_lifecycle_reschedule_quiet_hours_mismatch_expiry_and_revision(db_session):

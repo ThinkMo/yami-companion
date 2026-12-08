@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Bell,
   Camera,
@@ -41,10 +41,13 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { apiFetch, getStudentId, type CustomTaskItem, type RoutineItem, type Student } from "@/lib/api";
+import type { useDwsSync } from "@/lib/useDwsSync";
+import { useGuardianData } from "@/lib/useGuardianData";
 
 interface SettingsViewProps {
   student: Student | null;
   students: Student[];
+  dwsSync: ReturnType<typeof useDwsSync>;
   activeSubTab: string;
   onSubTabChange: (sub: string) => void;
   onRefreshStudents: () => Promise<unknown>;
@@ -115,6 +118,8 @@ interface BoundDevice {
   has_camera?: boolean;
   firmware_version?: string;
   active_student_id?: string | null;
+  online?: boolean;
+  profile_seen_at?: string | null;
 }
 
 interface CapabilitiesInfo {
@@ -127,7 +132,18 @@ interface CapabilitiesInfo {
   migration_supported?: boolean;
 }
 
-const DWS_SYNC_STORAGE_KEY = "yami_last_dws_sync";
+function webhookStatusLabel(status?: string): string {
+  switch (status) {
+    case "sent": return "已发送";
+    case "deferred_quiet": return "安静时段结束后发送";
+    case "no_webhook": return "尚未配置家庭群 Webhook";
+    case "invalid_webhook": return "家庭群 Webhook 地址无效";
+    case "pending":
+    case "sending": return "等待投递";
+    case undefined: return "状态未知";
+    default: return "投递失败";
+  }
+}
 
 function formatLocalTime(iso?: string | null): string {
   if (!iso) return "暂无";
@@ -164,12 +180,21 @@ function textToTeachers(raw: string): Record<string, string> {
 export function SettingsView({
   student,
   students,
+  dwsSync,
   activeSubTab,
   onSubTabChange,
   onRefreshStudents,
   onToast,
 }: SettingsViewProps) {
   const studentId = getStudentId(student);
+  const { banner: dwsSyncBanner, sync } = dwsSync;
+  const syncingDws = dwsSyncBanner?.tone === "pending";
+  const lifecycle = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    lifecycle.current = controller;
+    return () => controller.abort();
+  }, []);
 
   // Sub-tab 1: Profile
   const [name, setName] = useState(student?.name || "");
@@ -177,9 +202,15 @@ export function SettingsView({
   const [subBooks, setSubBooks] = useState<Record<string, string>>(
     student?.subject_textbooks || {}
   );
-  const [voiceprint, setVoiceprint] = useState(student?.voiceprint_consent ?? true);
-  const [cameraConsent, setCameraConsent] = useState(student?.camera_consent ?? true);
-  const [catalog, setCatalog] = useState<CatalogSubject[]>([]);
+  const [voiceprint, setVoiceprint] = useState(student?.voiceprint_consent ?? false);
+  const [cameraConsent, setCameraConsent] = useState(student?.camera_consent ?? false);
+  const loadCatalog = useCallback(async (signal: AbortSignal) => {
+    const result = await apiFetch<{ subjects: CatalogSubject[] }>(
+      `/v1/guardian/catalog/textbooks?grade=${grade}`, { signal }
+    );
+    return result.subjects || [];
+  }, [grade]);
+  const catalog = useGuardianData(loadCatalog).data || [];
   const [savingProfile, setSavingProfile] = useState(false);
 
   // Add student dialog
@@ -212,6 +243,7 @@ export function SettingsView({
   const [pairCode, setPairCode] = useState("");
   const [claiming, setClaiming] = useState(false);
   const [devices, setDevices] = useState<BoundDevice[]>([]);
+  const [switchingDeviceId, setSwitchingDeviceId] = useState<string | null>(null);
 
   const [dtAppId, setDtAppId] = useState("");
   const [dtAppSecret, setDtAppSecret] = useState("");
@@ -222,19 +254,6 @@ export function SettingsView({
   const [quietEnd, setQuietEnd] = useState("07:30");
   const [webhookUrl, setWebhookUrl] = useState("");
   const [webhookMeta, setWebhookMeta] = useState<WebhookConfig | null>(null);
-  const [syncingDws, setSyncingDws] = useState(false);
-  const [dwsSyncBanner, setDwsSyncBanner] = useState<{
-    ok: boolean;
-    text: string;
-    at?: string;
-  } | null>(() => {
-    try {
-      const raw = localStorage.getItem(DWS_SYNC_STORAGE_KEY);
-      return raw ? JSON.parse(raw) : null;
-    } catch {
-      return null;
-    }
-  });
   const [savingDt, setSavingDt] = useState(false);
 
   // Sub-tab 5: Backend & Migration
@@ -250,15 +269,12 @@ export function SettingsView({
     setCameraConsent(student.camera_consent);
   }, [student]);
 
-  useEffect(() => {
-    apiFetch<{ subjects: CatalogSubject[] }>(`/v1/guardian/catalog/textbooks?grade=${grade}`)
-      .then((res) => setCatalog(res.subjects || []))
-      .catch(() => {});
-  }, [grade]);
-
   async function loadWebhookConfig() {
+    const signal = lifecycle.current?.signal;
+    if (!signal || signal.aborted) return;
     try {
-      const w = await apiFetch<WebhookConfig>("/v1/guardian/family/webhook");
+      const w = await apiFetch<WebhookConfig>("/v1/guardian/family/webhook", { signal });
+      if (signal.aborted) return;
       setWebhookMeta(w);
       setWebhookUrl(w.dingtalk_webhook_url || "");
       setDtAppId(w.dingtalk_app_id || "");
@@ -272,20 +288,24 @@ export function SettingsView({
   }
 
   async function loadDevices() {
+    const signal = lifecycle.current?.signal;
+    if (!signal || signal.aborted) return;
     try {
-      const me = await apiFetch<{ devices?: BoundDevice[] }>("/v1/auth/me");
-      setDevices(Array.isArray(me?.devices) ? me.devices : []);
+      const me = await apiFetch<{ devices?: BoundDevice[] }>("/v1/auth/me", { signal });
+      if (!signal.aborted) setDevices(Array.isArray(me?.devices) ? me.devices : []);
     } catch {
-      setDevices([]);
+      if (!signal.aborted) setDevices([]);
     }
   }
 
   useEffect(() => {
-    if (!studentId) return;
+    const signal = lifecycle.current?.signal;
+    if (!studentId || !signal) return;
     apiFetch<{ schedule?: Record<string, string[]> }>(
-      `/v1/guardian/students/${studentId}/timetable`
+      `/v1/guardian/students/${studentId}/timetable`, { signal }
     )
       .then((res) => {
+        if (signal.aborted) return;
         const sc = res.schedule || {};
         setTimetable({
           "1": Array.isArray(sc["1"]) ? sc["1"] : [],
@@ -297,21 +317,25 @@ export function SettingsView({
       })
       .catch(() => {});
 
-    apiFetch<RoutineItem[]>("/v1/guardian/routines")
-      .then((rows) => setRoutines(Array.isArray(rows) ? rows : []))
-      .catch(() => {});
-
-    apiFetch<CustomTaskItem[]>(`/v1/guardian/students/${studentId}/custom-tasks`)
-      .then((rows) => setCustomTasks(Array.isArray(rows) ? rows : []))
-      .catch(() => {});
-
-    loadWebhookConfig();
-    loadDevices();
-
-    apiFetch<CapabilitiesInfo>("/v1/capabilities")
-      .then((c) => setCaps(c))
+    apiFetch<CustomTaskItem[]>(`/v1/guardian/students/${studentId}/custom-tasks`, { signal })
+      .then((rows) => { if (!signal.aborted) setCustomTasks(Array.isArray(rows) ? rows : []); })
       .catch(() => {});
   }, [studentId]);
+
+  useEffect(() => {
+    const signal = lifecycle.current?.signal;
+    if (!signal) return;
+    void loadWebhookConfig();
+    void loadDevices();
+
+    apiFetch<RoutineItem[]>("/v1/guardian/routines", { signal })
+      .then((rows) => { if (!signal.aborted) setRoutines(Array.isArray(rows) ? rows : []); })
+      .catch(() => {});
+
+    apiFetch<CapabilitiesInfo>("/v1/capabilities", { signal })
+      .then((c) => { if (!signal.aborted) setCaps(c); })
+      .catch(() => {});
+  }, []);
 
   async function saveProfile(e: React.FormEvent) {
     e.preventDefault();
@@ -364,6 +388,7 @@ export function SettingsView({
         reader.onerror = () => reject(new Error("读取图片失败"));
         reader.readAsDataURL(file);
       });
+      if (lifecycle.current?.signal.aborted) return;
       const res = await apiFetch<{ schedule: Record<string, string[]>; provider?: string }>(
         `/v1/guardian/students/${studentId}/timetable/ocr`,
         {
@@ -539,11 +564,28 @@ export function SettingsView({
   async function revokeDevice(id: string) {
     if (!window.confirm("确定解绑该 Mosaico 设备？")) return;
     try {
-      await apiFetch(`/v1/auth/devices/${id}`, { method: "DELETE" });
+      await apiFetch(`/v1/auth/devices/${encodeURIComponent(id)}/revoke`, { method: "POST" });
       onToast("已解绑设备");
       await loadDevices();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "解绑失败", "err");
+    }
+  }
+
+  async function switchDeviceStudent(deviceId: string, targetStudentId: string) {
+    if (!targetStudentId) return;
+    setSwitchingDeviceId(deviceId);
+    try {
+      await apiFetch(`/v1/auth/devices/${encodeURIComponent(deviceId)}/active-student`, {
+        method: "POST",
+        body: JSON.stringify({ student_id: targetStudentId }),
+      });
+      onToast("已切换设备当前孩子");
+      await loadDevices();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "切换失败", "err");
+    } finally {
+      setSwitchingDeviceId(null);
     }
   }
 
@@ -596,8 +638,9 @@ export function SettingsView({
 
   async function testWebhook() {
     try {
-      await apiFetch("/v1/guardian/family/webhook/test", { method: "POST" });
-      onToast("已发送测试消息到家庭钉钉群");
+      const result = await apiFetch<{ status: string }>("/v1/guardian/family/webhook/test", { method: "POST" });
+      onToast(webhookStatusLabel(result.status),
+        ["sent", "deferred_quiet", "pending", "sending"].includes(result.status) ? "ok" : "err");
       await loadWebhookConfig();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "测试失败", "err");
@@ -605,46 +648,8 @@ export function SettingsView({
   }
 
   async function syncDwsNow() {
-    setSyncingDws(true);
-    setDwsSyncBanner({ ok: true, text: "正在通过钉钉拉取最新家校本/班级群消息，请稍候..." });
-    try {
-      const res = await apiFetch<{
-        status?: string;
-        synced_count?: number;
-        errors?: string[];
-        message?: string;
-      }>("/v1/guardian/family/dingtalk/dws-sync", { method: "POST" });
-      const count = Number(res?.synced_count ?? 0);
-      const errs = Array.isArray(res?.errors) ? res.errors.filter(Boolean) : [];
-      const ok = res?.status !== "failed" && errs.length === 0;
-      const summary =
-        errs.length > 0
-          ? `同步异常（已入库 ${count} 条）：${errs.join("；")}`
-          : count > 0
-          ? `同步成功：新入库 ${count} 条作业/通知记录`
-          : res?.message || "同步完成：暂无新消息（已是最新）";
-      const nextBanner = { ok, text: summary, at: new Date().toISOString() };
-      setDwsSyncBanner(nextBanner);
-      try {
-        localStorage.setItem(DWS_SYNC_STORAGE_KEY, JSON.stringify(nextBanner));
-      } catch {
-        // ignore
-      }
-      onToast(summary, ok ? "ok" : "err");
-      await loadWebhookConfig();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "同步失败";
-      const nextBanner = { ok: false, text: `同步失败：${msg}`, at: new Date().toISOString() };
-      setDwsSyncBanner(nextBanner);
-      try {
-        localStorage.setItem(DWS_SYNC_STORAGE_KEY, JSON.stringify(nextBanner));
-      } catch {
-        // ignore
-      }
-      onToast(msg, "err");
-    } finally {
-      setSyncingDws(false);
-    }
+    await sync();
+    await loadWebhookConfig();
   }
 
   async function exportBundle() {
@@ -667,6 +672,7 @@ export function SettingsView({
     setImporting(true);
     try {
       const text = await file.text();
+      if (lifecycle.current?.signal.aborted) return;
       const parsed = JSON.parse(text);
       await apiFetch("/v1/guardian/family/import", {
         method: "POST",
@@ -788,18 +794,18 @@ export function SettingsView({
                 <div className="flex flex-col gap-4">
                   <div className="flex items-center justify-between gap-4">
                     <div className="flex flex-col gap-0.5">
-                      <Label>声纹识别</Label>
+                      <Label>声纹识别（待接入）</Label>
                       <span className="text-xs text-muted-foreground">
-                        多孩家庭自动识别当前说话的孩子
+                        当前请在桌宠上手动切换孩子
                       </span>
                     </div>
-                    <Switch checked={voiceprint} onCheckedChange={setVoiceprint} />
+                    <Switch checked={voiceprint} onCheckedChange={setVoiceprint} disabled={!voiceprint} />
                   </div>
                   <div className="flex items-center justify-between gap-4">
                     <div className="flex flex-col gap-0.5">
                       <Label>摄像头按需授权</Label>
                       <span className="text-xs text-muted-foreground">
-                        仅用于「帮我看这道题」启发讲解与书桌查看，不用于作业留证
+                        用于拍题、书桌查看和主动提交作业照片
                       </span>
                     </div>
                     <div className="flex items-center gap-2.5 shrink-0">
@@ -1089,23 +1095,52 @@ export function SettingsView({
                   {devices.map((d) => (
                     <div
                       key={d.id}
-                      className="flex items-center justify-between gap-3 rounded-lg border border-border px-3.5 py-2.5 text-xs"
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border px-3.5 py-2.5 text-xs"
                     >
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Badge variant="success">在线/已绑定</Badge>
-                        <span className="font-mono">{d.hardware_uid || d.id}</span>
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        {d.online ? (
+                          <Badge variant="success">在线</Badge>
+                        ) : (
+                          <Badge variant="outline">已绑定（离线）</Badge>
+                        )}
+                        <span className="font-mono break-all">{d.hardware_uid || d.id}</span>
                         {d.firmware_version && (
                           <span className="text-muted-foreground">v{d.firmware_version}</span>
                         )}
                       </div>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="text-muted-foreground hover:text-destructive"
-                        onClick={() => revokeDevice(d.id)}
-                      >
-                        解绑
-                      </Button>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {students.length > 0 && (
+                          <Select
+                            value={d.active_student_id || ""}
+                            disabled={switchingDeviceId === d.id}
+                            onValueChange={(val) => void switchDeviceStudent(d.id, val)}
+                          >
+                            <SelectTrigger className="w-[132px] h-8 text-xs">
+                              <SelectValue placeholder="当前孩子" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectGroup>
+                                {students.map((s) => {
+                                  const sid = getStudentId(s);
+                                  return (
+                                    <SelectItem key={sid} value={sid}>
+                                      {s.name}
+                                    </SelectItem>
+                                  );
+                                })}
+                              </SelectGroup>
+                            </SelectContent>
+                          </Select>
+                        )}
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="text-muted-foreground hover:text-destructive"
+                          onClick={() => revokeDevice(d.id)}
+                        >
+                          解绑
+                        </Button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -1347,10 +1382,13 @@ export function SettingsView({
 
               {dwsSyncBanner && (
                 <div
+                  role="status"
                   className={
-                    dwsSyncBanner.ok
-                      ? "rounded-lg border border-blue-200 bg-accent/60 px-3.5 py-2 text-xs text-accent-foreground flex items-center justify-between gap-2"
-                      : "rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-destructive flex items-center justify-between gap-2"
+                    dwsSyncBanner.tone === "error"
+                      ? "rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-destructive flex items-center justify-between gap-2"
+                      : dwsSyncBanner.tone === "warning"
+                        ? "rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900 flex items-center justify-between gap-2"
+                        : "rounded-lg border border-blue-200 bg-accent/60 px-3.5 py-2 text-xs text-accent-foreground flex items-center justify-between gap-2"
                   }
                 >
                   <span>{dwsSyncBanner.text}</span>
@@ -1394,13 +1432,9 @@ export function SettingsView({
               {latestAlert && (
                 <div className="rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2 min-w-0">
-                    <span
-                      className={
-                        latestAlert.status === "failed"
-                          ? "size-2 rounded-full bg-destructive shrink-0"
-                          : "size-2 rounded-full bg-emerald-500 shrink-0"
-                      }
-                    />
+                    <Badge variant={latestAlert.status === "sent" ? "success" : "outline"}>
+                      {webhookStatusLabel(latestAlert.status)}
+                    </Badge>
                     <span className="truncate">{latestAlert.summary}</span>
                   </div>
                   <span className="text-muted-foreground shrink-0">
@@ -1446,7 +1480,7 @@ export function SettingsView({
             <CardHeader>
               <CardTitle>家庭数据双向迁移</CardTitle>
               <CardDescription>
-                导出不包含密钥与登录态的完整学习档案、课表、单元学情与桌宠进度，随时在本地与云端之间无损迁移。
+                导出不含密钥与登录态的学生档案、作业、历史日历、成长记录、自定义任务、复习队列、长期记忆、技能配置与桌宠进度。课表、定时提醒、单元卷、听写会话与原提交照片暂不随包迁移，迁移后需重新绑定设备。
               </CardDescription>
             </CardHeader>
             <CardContent className="flex flex-wrap gap-3">

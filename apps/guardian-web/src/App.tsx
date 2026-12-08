@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   CalendarCheck2,
   HelpCircle,
@@ -11,7 +11,6 @@ import {
 } from "lucide-react";
 import { AuthScreen } from "@/components/AuthScreen";
 import { GrowthView } from "@/components/GrowthView";
-import { SettingsView } from "@/components/SettingsView";
 import { SkillsView } from "@/components/SkillsView";
 import { TodayView } from "@/components/TodayView";
 import { Badge } from "@/components/ui/badge";
@@ -34,6 +33,8 @@ import {
 import {
   ApiError,
   apiFetch,
+  getStoredFamily,
+  getStoredToken,
   getStudentId,
   setStoredAuth,
   type CustomTaskItem,
@@ -43,6 +44,8 @@ import {
   type Student,
   type TodayResponse,
 } from "@/lib/api";
+import { useDwsSync } from "@/lib/useDwsSync";
+import { useGuardianData } from "@/lib/useGuardianData";
 import { cn } from "@/lib/utils";
 
 type NavTab = "today" | "growth" | "skills" | "settings";
@@ -51,6 +54,10 @@ const VALID_SETTINGS_TABS = ["profile", "schedule", "devices", "pet", "backend"]
 type SettingsSubTab = (typeof VALID_SETTINGS_TABS)[number];
 
 const STUDENT_STORAGE_KEY = "yami_guardian_selected_student";
+const SettingsView = lazy(async () => {
+  const { SettingsView } = await import("@/components/SettingsView");
+  return { default: SettingsView };
+});
 
 function parseHashRoute(): { tab: NavTab; settingsSub: SettingsSubTab } {
   const raw = (window.location.hash || "").replace(/^#\/?/, "");
@@ -76,44 +83,121 @@ const NAV_ITEMS: Array<{ key: NavTab; label: string; icon: typeof CalendarCheck2
   { key: "settings", label: "设置", icon: Settings },
 ];
 
-function todayIso(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
-    d.getDate()
-  ).padStart(2, "0")}`;
+interface GuardianAccount {
+  familyId: string;
+  accountName: string;
+  initialStudents: Student[];
 }
 
 export function App() {
+  const [account, setAccount] = useState<GuardianAccount | null>(null);
   const [booting, setBooting] = useState(true);
-  const [needsAuth, setNeedsAuth] = useState(false);
-  const [accountName, setAccountName] = useState("家长");
+  const [bootError, setBootError] = useState("");
+  const bootRequest = useRef<AbortController | null>(null);
 
+  const bootstrap = useCallback(async () => {
+    bootRequest.current?.abort();
+    const request = new AbortController();
+    const { signal } = request;
+    bootRequest.current = request;
+    setBooting(true);
+    setBootError("");
+    try {
+      let familyId: string;
+      let accountName = "家长";
+      const token = getStoredToken();
+      if (token) {
+        const me = await apiFetch<{
+          user: { account: string; display_name: string };
+          family: { id: string };
+        }>("/v1/auth/me", { signal });
+        if (signal.aborted) return;
+        familyId = me.family.id;
+        accountName = me.user.display_name || me.user.account || accountName;
+        setStoredAuth(token, familyId);
+      } else {
+        // Anonymous access uses the server's demo family, never a previous login.
+        setStoredAuth(null, null);
+        familyId = getStoredFamily();
+      }
+      const initialStudents = await apiFetch<Student[]>("/v1/guardian/students", { signal });
+      if (!signal.aborted) setAccount({ familyId, accountName, initialStudents });
+    } catch (error) {
+      if (signal.aborted) return;
+      setAccount(null);
+      if (error instanceof ApiError && [401, 403].includes(error.status)) {
+        setStoredAuth(null, null);
+      } else {
+        setBootError(error instanceof Error ? error.message : "加载家长端失败");
+      }
+    } finally {
+      if (!signal.aborted) setBooting(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void bootstrap();
+    return () => bootRequest.current?.abort();
+  }, [bootstrap]);
+
+  function handleLogout() {
+    const logout = apiFetch("/v1/auth/logout", { method: "POST" });
+    bootRequest.current?.abort();
+    setStoredAuth(null, null);
+    setAccount(null);
+    void logout.catch(() => {});
+  }
+
+  if (booting || bootError) {
+    return (
+      <div className="min-h-screen flex flex-col gap-3 items-center justify-center bg-background text-sm text-muted-foreground">
+        {booting ? "正在加载芽米家长端..." : (
+          <>
+            <p>{bootError}</p>
+            <Button variant="outline" onClick={bootstrap}>重试</Button>
+          </>
+        )}
+      </div>
+    );
+  }
+
+  if (!account) return <AuthScreen onSuccess={bootstrap} />;
+
+  return <GuardianSession key={account.familyId} account={account} onLogout={handleLogout} />;
+}
+
+function GuardianSession({ account, onLogout }: { account: GuardianAccount; onLogout: () => void }) {
+  const { familyId, accountName, initialStudents } = account;
+  const dwsSync = useDwsSync(familyId);
   const initialRoute = parseHashRoute();
   const [tab, setTabState] = useState<NavTab>(initialRoute.tab);
-  const [settingsSubTab, setSettingsSubTabState] = useState<SettingsSubTab>(
-    initialRoute.settingsSub
-  );
-  const [students, setStudents] = useState<Student[]>([]);
-  const [studentId, setStudentIdState] = useState<string>(() => {
+  const [settingsSubTab, setSettingsSubTabState] = useState<SettingsSubTab>(initialRoute.settingsSub);
+  const [students, setStudents] = useState(initialStudents);
+  const studentStorageKey = `${STUDENT_STORAGE_KEY}:${familyId}`;
+  const [studentId, setStudentId] = useState<string>(() => {
     try {
-      return localStorage.getItem(STUDENT_STORAGE_KEY) || "";
+      return localStorage.getItem(studentStorageKey) || "";
     } catch {
       return "";
     }
   });
-  const [selectedDate, setSelectedDate] = useState<string>("");
+  const currentStudent = students.find((s) => getStudentId(s) === studentId) || students[0] || null;
+  const activeStudentId = getStudentId(currentStudent);
+  const [dateSelection, setDateSelection] = useState({ studentId: activeStudentId, date: "" });
+  const selectedDate = dateSelection.studentId === activeStudentId ? dateSelection.date : "";
 
-  const setStudentId = useCallback((updater: string | ((prev: string) => string)) => {
-    setStudentIdState((prev) => {
-      const next = typeof updater === "function" ? updater(prev) : updater;
-      try {
-        if (next) localStorage.setItem(STUDENT_STORAGE_KEY, next);
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  }, []);
+  const setSelectedDate = useCallback((date: string) => {
+    setDateSelection({ studentId: activeStudentId, date });
+  }, [activeStudentId]);
+
+  useEffect(() => {
+    try {
+      if (activeStudentId) localStorage.setItem(studentStorageKey, activeStudentId);
+      else localStorage.removeItem(studentStorageKey);
+    } catch {
+      // The current selection still works when storage is unavailable.
+    }
+  }, [activeStudentId, studentStorageKey]);
 
   const setTab = useCallback(
     (next: NavTab) => {
@@ -138,172 +222,81 @@ export function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  const [today, setToday] = useState<TodayResponse | null>(null);
-  const [customTasks, setCustomTasks] = useState<CustomTaskItem[]>([]);
-  const [pet, setPet] = useState<PetSummary | null>(null);
-  const [activeDates, setActiveDates] = useState<string[]>([]);
-  const [analytics, setAnalytics] = useState<GrowthAnalytics | null>(null);
-  const [skills, setSkills] = useState<SkillItem[]>([]);
-  const [loading, setLoading] = useState(false);
+  const studentsRequest = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    studentsRequest.current = new AbortController();
+    return () => studentsRequest.current?.abort();
+  }, []);
+  const loadStudents = useCallback(async () => {
+    const previous = studentsRequest.current;
+    if (!previous || previous.signal.aborted) return;
+    previous.abort();
+    const request = new AbortController();
+    studentsRequest.current = request;
+    try {
+      const list = await apiFetch<Student[]>("/v1/guardian/students", { signal: request.signal });
+      if (!request.signal.aborted) setStudents(list);
+    } catch (error) {
+      if (!request.signal.aborted) throw error;
+    }
+  }, []);
 
   const [helpOpen, setHelpOpen] = useState(false);
-  const [toast, setToast] = useState<{ msg: string; tone: "ok" | "err" } | null>(null);
+  const toastScope = useMemo(() => ({}), [tab, activeStudentId, selectedDate]);
+  const activeToastScope = useRef<typeof toastScope | null>(null);
+  const [toast, setToast] = useState<{ msg: string; tone: "ok" | "err"; scope: typeof toastScope } | null>(null);
+  useLayoutEffect(() => {
+    activeToastScope.current = toastScope;
+    return () => { activeToastScope.current = null; };
+  }, [toastScope]);
 
   const showToast = useCallback((msg: string, tone: "ok" | "err" = "ok") => {
-    setToast({ msg, tone });
+    if (activeToastScope.current !== toastScope) return;
+    const next = { msg, tone, scope: toastScope };
+    setToast(next);
     window.setTimeout(() => {
-      setToast((prev) => (prev?.msg === msg ? null : prev));
+      setToast((prev) => (prev === next ? null : prev));
     }, 3000);
-  }, []);
+  }, [toastScope]);
 
-  const loadStudents = useCallback(async () => {
-    const list = await apiFetch<Student[]>("/v1/guardian/students");
-    setStudents(list);
-    setStudentId((prev) => {
-      if (prev && list.some((s) => getStudentId(s) === prev)) return prev;
-      return getStudentId(list[0]);
-    });
-    return list;
-  }, []);
+  const loadToday = useCallback(async (signal: AbortSignal) => {
+    const qs = selectedDate ? `?target_date=${encodeURIComponent(selectedDate)}` : "";
+    const [today, customTasks, petResponse] = await Promise.all([
+      apiFetch<TodayResponse>(`/v1/guardian/students/${activeStudentId}/today${qs}`, { signal }),
+      apiFetch<CustomTaskItem[]>(`/v1/guardian/students/${activeStudentId}/custom-tasks`, { signal }).catch(() => []),
+      apiFetch<{ pet?: PetSummary } | PetSummary>(
+        `/v1/guardian/students/${activeStudentId}/pet`, { signal }
+      ).catch(() => null),
+    ]);
+    const pet = petResponse && "pet" in petResponse && petResponse.pet
+      ? petResponse.pet
+      : petResponse as PetSummary | null;
+    return { today, customTasks: Array.isArray(customTasks) ? customTasks : [], pet };
+  }, [activeStudentId, selectedDate]);
 
-  const bootstrap = useCallback(async () => {
-    setBooting(true);
-    try {
-      try {
-        const me = await apiFetch<{
-          user?: { account?: string; display_name?: string };
-          family?: { id?: string };
-        }>("/v1/auth/me");
-        const label = me?.user?.display_name || me?.user?.account;
-        if (label) setAccountName(label);
-      } catch (e) {
-        if (e instanceof ApiError && e.status === 401) {
-          // Check if local dev/workbuddy mode allows direct access
-          try {
-            const list = await apiFetch<Student[]>("/v1/guardian/students");
-            setStudents(list);
-            setStudentId(getStudentId(list[0]));
-            setNeedsAuth(false);
-            setBooting(false);
-            return;
-          } catch {
-            setNeedsAuth(true);
-            setBooting(false);
-            return;
-          }
-        }
-      }
-      await loadStudents();
-      setNeedsAuth(false);
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 401) {
-        setNeedsAuth(true);
-      }
-    } finally {
-      setBooting(false);
-    }
-  }, [loadStudents]);
+  const loadGrowth = useCallback((signal: AbortSignal) => (
+    apiFetch<GrowthAnalytics>(`/v1/guardian/students/${activeStudentId}/growth/analytics`, { signal })
+  ), [activeStudentId]);
 
-  useEffect(() => {
-    bootstrap();
-  }, [bootstrap]);
-
-  const loadToday = useCallback(async () => {
-    if (!studentId) return;
-    setLoading(true);
-    try {
-      const qs = selectedDate ? `?target_date=${encodeURIComponent(selectedDate)}` : "";
-      const [res, ctRes, petRes] = await Promise.all([
-        apiFetch<TodayResponse>(`/v1/guardian/students/${studentId}/today${qs}`),
-        apiFetch<CustomTaskItem[]>(`/v1/guardian/students/${studentId}/custom-tasks`).catch(
-          () => []
-        ),
-        apiFetch<{ pet?: PetSummary } | PetSummary>(
-          `/v1/guardian/students/${studentId}/pet`
-        ).catch(() => null),
-      ]);
-      setToday(res);
-      setCustomTasks(Array.isArray(ctRes) ? ctRes : []);
-      setPet(petRes && "pet" in petRes && petRes.pet ? petRes.pet : (petRes as PetSummary | null));
-      const monthParam = (selectedDate || res?.today_date || todayIso()).slice(0, 7);
-      const calRes = await apiFetch<GrowthAnalytics>(
-        `/v1/guardian/students/${studentId}/growth/analytics?month=${encodeURIComponent(monthParam)}`
-      ).catch(() => null);
-      if (calRes?.monthly_calendar?.days) {
-        setActiveDates(
-          calRes.monthly_calendar.days
-            .filter((d) => (d.homework_total || 0) > 0 || d.has_activity)
-            .map((d) => d.date)
-        );
-      }
-    } catch (e) {
-      showToast(e instanceof Error ? e.message : "加载今日数据失败", "err");
-    } finally {
-      setLoading(false);
-    }
-  }, [studentId, selectedDate, showToast]);
-
-  const loadGrowth = useCallback(async () => {
-    if (!studentId) return;
-    setLoading(true);
-    try {
-      const res = await apiFetch<GrowthAnalytics>(
-        `/v1/guardian/students/${studentId}/growth/analytics`
-      );
-      setAnalytics(res);
-    } catch (e) {
-      showToast(e instanceof Error ? e.message : "加载成长数据失败", "err");
-    } finally {
-      setLoading(false);
-    }
-  }, [studentId, showToast]);
-
-  const loadSkills = useCallback(async () => {
-    if (!studentId) return;
-    setLoading(true);
-    try {
-      const res = await apiFetch<{ skills?: SkillItem[] } | SkillItem[]>(
-        `/v1/guardian/students/${studentId}/skills`
-      );
-      setSkills(Array.isArray(res) ? res : res.skills || []);
-    } catch (e) {
-      showToast(e instanceof Error ? e.message : "加载技能列表失败", "err");
-    } finally {
-      setLoading(false);
-    }
-  }, [studentId, showToast]);
-
-  useEffect(() => {
-    if (!studentId || needsAuth) return;
-    if (tab === "today") loadToday();
-    else if (tab === "growth") loadGrowth();
-    else if (tab === "skills") loadSkills();
-  }, [tab, studentId, selectedDate, needsAuth, loadToday, loadGrowth, loadSkills]);
-
-  async function handleLogout() {
-    try {
-      await apiFetch("/v1/auth/logout", { method: "POST" });
-    } catch {
-      // ignore
-    }
-    setStoredAuth(null);
-    setNeedsAuth(true);
-  }
-
-  if (booting) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-background text-sm text-muted-foreground">
-        正在加载芽米家长端...
-      </div>
+  const loadSkills = useCallback(async (signal: AbortSignal) => {
+    const res = await apiFetch<{ skills?: SkillItem[] } | SkillItem[]>(
+      `/v1/guardian/students/${activeStudentId}/skills`, { signal }
     );
-  }
+    return Array.isArray(res) ? res : res.skills || [];
+  }, [activeStudentId]);
 
-  if (needsAuth) {
-    return <AuthScreen onSuccess={bootstrap} />;
-  }
-
-  const currentStudent = students.find((s) => getStudentId(s) === studentId) || null;
-  const activeStudentId = getStudentId(currentStudent);
+  const onTodayError = useCallback((error: unknown) => {
+    showToast(error instanceof Error ? error.message : "加载今日数据失败", "err");
+  }, [showToast]);
+  const onGrowthError = useCallback((error: unknown) => {
+    showToast(error instanceof Error ? error.message : "加载成长数据失败", "err");
+  }, [showToast]);
+  const onSkillsError = useCallback((error: unknown) => {
+    showToast(error instanceof Error ? error.message : "加载技能列表失败", "err");
+  }, [showToast]);
+  const today = useGuardianData(tab === "today" && activeStudentId ? loadToday : null, onTodayError);
+  const growth = useGuardianData(tab === "growth" && activeStudentId ? loadGrowth : null, onGrowthError);
+  const skills = useGuardianData(tab === "skills" && activeStudentId ? loadSkills : null, onSkillsError);
 
   return (
     <div className="min-h-screen flex flex-col bg-background text-foreground">
@@ -319,10 +312,10 @@ export function App() {
         <div className="flex items-center gap-2">
           {students.length > 0 && (
             <Select
-              value={studentId}
+              value={activeStudentId}
               onValueChange={(val) => {
                 setStudentId(val);
-                setSelectedDate("");
+                setDateSelection({ studentId: val, date: "" });
               }}
             >
               <SelectTrigger className="w-[148px] h-8 text-xs">
@@ -352,7 +345,7 @@ export function App() {
             <HelpCircle className="size-4" />
           </Button>
 
-          <Button variant="ghost" size="icon" className="size-8" onClick={handleLogout} title="退出登录">
+          <Button variant="ghost" size="icon" className="size-8" onClick={onLogout} title="退出登录">
             <LogOut className="size-4" />
           </Button>
         </div>
@@ -386,48 +379,54 @@ export function App() {
 
         {/* Main Content Area */}
         <main className="flex-1 min-w-0 p-4 pb-20 md:p-6 md:pb-8 max-w-6xl w-full mx-auto">
-          {!currentStudent ? (
+          {tab === "settings" ? (
+            <Suspense fallback={<p className="text-sm text-muted-foreground">正在加载设置...</p>}>
+              <SettingsView
+                key={activeStudentId}
+                student={currentStudent}
+                students={students}
+                dwsSync={dwsSync}
+                activeSubTab={settingsSubTab}
+                onSubTabChange={(sub) => setSettingsSubTab(sub as SettingsSubTab)}
+                onRefreshStudents={loadStudents}
+                onToast={showToast}
+              />
+            </Suspense>
+          ) : !currentStudent ? (
             <div className="rounded-xl border border-dashed border-border p-12 text-center text-sm text-muted-foreground">
               暂无学生档案，请前往「设置」添加孩子。
             </div>
           ) : tab === "today" ? (
             <TodayView
+              key={JSON.stringify([activeStudentId, selectedDate])}
               studentId={activeStudentId}
-              today={today}
-              customTasks={customTasks}
-              pet={pet}
-              activeDates={activeDates}
+              today={today.data?.today ?? null}
+              customTasks={today.data?.customTasks ?? []}
+              pet={today.data?.pet ?? null}
               selectedDate={selectedDate}
-              loading={loading}
+              loading={today.loading}
               onSelectDate={setSelectedDate}
-              onRefresh={loadToday}
+              onRefresh={today.refresh}
               onToast={showToast}
             />
           ) : tab === "growth" ? (
             <GrowthView
+              key={activeStudentId}
               studentId={activeStudentId}
               studentName={currentStudent.name}
-              analytics={analytics}
-              loading={loading}
-              onRefresh={loadGrowth}
-              onToast={showToast}
-            />
-          ) : tab === "skills" ? (
-            <SkillsView
-              studentId={activeStudentId}
-              studentName={currentStudent.name}
-              skills={skills}
-              loading={loading}
-              onRefresh={loadSkills}
+              analytics={growth.data}
+              loading={growth.loading}
+              onRefresh={growth.refresh}
               onToast={showToast}
             />
           ) : (
-            <SettingsView
-              student={currentStudent}
-              students={students}
-              activeSubTab={settingsSubTab}
-              onSubTabChange={(sub) => setSettingsSubTab(sub as SettingsSubTab)}
-              onRefreshStudents={loadStudents}
+            <SkillsView
+              key={activeStudentId}
+              studentId={activeStudentId}
+              studentName={currentStudent.name}
+              skills={skills.data ?? []}
+              loading={skills.loading}
+              onRefresh={skills.refresh}
               onToast={showToast}
             />
           )}
@@ -457,7 +456,7 @@ export function App() {
       </nav>
 
       {/* Toast */}
-      {toast && (
+      {toast?.scope === toastScope && (
         <div
           className={cn(
             "fixed bottom-16 md:bottom-6 right-4 z-50 rounded-lg border px-4 py-2.5 text-xs font-medium shadow-md",

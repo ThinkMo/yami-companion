@@ -70,7 +70,31 @@ def test_agent_harness_tools_vision_consent_and_guardian_island(client, db_sessi
     assert "configured_providers" in m.json()
 
 
-def test_voice_self_report_submission_and_full_duplex_ws(client, db_session):
+def test_voice_websocket_distinguishes_spoken_audio_from_a_chime(client, monkeypatch):
+    from backend.api import main as api_main
+
+    monkeypatch.setattr(api_main.settings, "tencent_secret_id", "")
+    monkeypatch.setattr(api_main, "_synthesize_macos_chinese_tts_pcm", lambda _: b"")
+    monkeypatch.setattr("backend.providers.voice._edge_tts_pcm", lambda _: b"")
+    monkeypatch.setattr("backend.providers.voice._windows_sapi_pcm", lambda _: b"")
+    client.post("/v1/guardian/dev/seed-demo").raise_for_status()
+
+    with client.websocket_connect("/v1/ws/voice") as ws:
+        ws.send_json({"type": "end_of_turn"})
+        assert ws.receive_json()["type"] == "transcript"
+        assert ws.receive_json()["type"] == "clause"
+        assert ws.receive_bytes()
+        assert ws.receive_json()["audio_available"] is False
+
+        monkeypatch.setattr("backend.providers.voice._edge_tts_pcm", lambda _: b"\x00\x00" * 100)
+        ws.send_json({"type": "end_of_turn"})
+        assert ws.receive_json()["type"] == "transcript"
+        assert ws.receive_json()["type"] == "clause"
+        assert len(ws.receive_bytes()) == 200
+        assert ws.receive_json()["audio_available"] is True
+
+
+def test_voice_self_report_submission_and_full_duplex_ws(client, db_session, monkeypatch):
     client.post("/v1/guardian/dev/seed-demo")
 
     # 1. Student voice self-report: "英语我已经在钉钉交好了" -> child_said_done (never grants island material)
@@ -316,6 +340,7 @@ def test_voice_self_report_submission_and_full_duplex_ws(client, db_session):
 
     # Mosaico uploads desk-check JPEG -> privacy-safe summary returned & cached (zero image saved)
     fake_jpg = b"\xff\xd8\xff\xe0" + b"\x00" * 128 + b"\xff\xd9"
+    monkeypatch.setattr("backend.api.main._call_doubao_vision_desk_check", lambda *_: (True, "坐在书桌旁。"))
     desk_up = client.post(
         "/v1/vision/desk-check",
         headers={"X-Hardware-Uid": "mosaico-yami-s31", "Content-Type": "image/jpeg"},

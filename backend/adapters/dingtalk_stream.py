@@ -175,24 +175,25 @@ class YamiDingTalkBotHandler(ChatbotHandler):
         download_codes, text = self._extract_images_and_text(raw_data, incoming)
 
         sender_ids = {str(raw_data.get(key) or "") for key in ("senderId", "senderStaffId")} - {""}
-        personal = str(raw_data.get("conversationType")) == "1"
+        conv_type = str(raw_data.get("conversationType") or "")
+        personal = conv_type == "1"
+        is_authorized_guardian = bool(sender_ids & self.guardian_ids)
 
         try:
             with SessionLocal() as db:
-                if personal and sender_ids & self.guardian_ids:
-                    if download_codes:
-                        img_bytes, mime = self._download_dingtalk_image(download_codes[0], robot_code)
-                        data = import_dingtalk_image(db, self.family_id, img_bytes, mime, None, sender, text)
-                    else:
-                        data = handle_guardian_dingtalk_message(db, self.family_id, {
-                            "senderNick": sender, "conversationId": conv_id,
-                            "text": {"content": text}, "wait_seconds": 8.0,
-                        })
-                elif conv_id and not personal:
-                    groups = list(db.scalars(select(DingTalkClassGroup).where(
-                        DingTalkClassGroup.family_id == self.family_id,
-                        DingTalkClassGroup.conversation_id == conv_id,
-                    )))
+                groups = (
+                    list(
+                        db.scalars(
+                            select(DingTalkClassGroup).where(
+                                DingTalkClassGroup.family_id == self.family_id,
+                                DingTalkClassGroup.conversation_id == conv_id,
+                            )
+                        )
+                    )
+                    if conv_id and not personal
+                    else []
+                )
+                if groups:
                     matched = False
                     stream_msg_id = str(raw_data.get("msgId") or "").strip()
                     for group in groups:
@@ -238,12 +239,39 @@ class YamiDingTalkBotHandler(ChatbotHandler):
                             except IntegrityError:
                                 db.rollback()
                     # Class imports are silent to avoid publishing student records into the class group.
+                    logger.info("class_group_import conv_id=%s matched=%s", conv_id, matched)
                     return AckMessage.STATUS_OK, "imported" if matched else "ignored"
-                else:
+
+                if not is_authorized_guardian:
+                    logger.warning(
+                        "Ignored DingTalk message from unauthorized sender=%s sender_ids=%s conv_type=%s conv_id=%s "
+                        "(add sender_id to YAMI_DINGTALK_GUARDIAN_IDS in .env to authorize)",
+                        sender,
+                        sorted(sender_ids),
+                        conv_type,
+                        conv_id,
+                    )
                     return AckMessage.STATUS_OK, "ignored"
+
+                logger.info("guardian_reply personal=%s conv_id=%s sender=%s", personal, conv_id, sender)
+                if download_codes:
+                    img_bytes, mime = self._download_dingtalk_image(download_codes[0], robot_code)
+                    data = import_dingtalk_image(db, self.family_id, img_bytes, mime, None, sender, text)
+                else:
+                    data = handle_guardian_dingtalk_message(
+                        db,
+                        self.family_id,
+                        {
+                            "senderNick": sender,
+                            "conversationId": conv_id,
+                            "text": {"content": text},
+                            "wait_seconds": 15.0,
+                            "cross_process_camera": True,
+                        },
+                    )
         except Exception:
             logger.exception("DingTalk message handling failed")
-            if personal and sender_ids & self.guardian_ids:
+            if is_authorized_guardian:
                 self.reply_text("芽米暂时无法处理这条消息，请稍后重试。", incoming)
             return AckMessage.STATUS_OK, "processing_error"
 
@@ -259,6 +287,7 @@ class YamiDingTalkBotHandler(ChatbotHandler):
                     md_text = f"![书桌现场照片]({media_id})\n\n" + md_text
                 except Exception as exc:
                     logger.warning("DingTalk photo upload failed, sending text summary only: %s", exc)
+                    md_text = md_text + "\n\n> 图片上传钉钉失败，已仅发送文字观察结果。"
             self.reply_markdown(md.get("title", "芽米回复"), md_text, incoming)
         else:
             reply_txt = (data.get("text") or {}).get("content") or str(data)

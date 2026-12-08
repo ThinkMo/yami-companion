@@ -173,7 +173,7 @@ def test_distinct_9_breed_and_runaway_assets_and_glyph_header():
     # Every single animated sprite atlas + sunny room stage is binary-distinct
     assert len(hashes) == 10
 
-    hdr = (root / "firmware" / "esp-mosaico-vibe" / "projects" / "yami" / "components" / "app_hello" / "yami_pet_sprites.h").read_text(encoding="utf-8")
+    hdr = (root / "firmware" / "yami" / "components" / "app_hello" / "yami_pet_sprites.h").read_text(encoding="utf-8")
     assert "pet_all_rgb[9]" in hdr
     assert "pet_all_a4[9]" in hdr
     assert "bg_sunny_room_rgb" in hdr
@@ -186,22 +186,34 @@ def test_distinct_9_breed_and_runaway_assets_and_glyph_header():
 def test_mosaico_480x480_fullscreen_polaroid_ui_and_c_renderer():
     import json
     from pathlib import Path
+    import shutil
     import subprocess
 
+    import pytest
+
     root = Path(__file__).resolve().parents[2]
+    inc_app = root / "firmware" / "yami" / "components" / "app_hello"
+    ui = inc_app / "ui"
     main_json = json.loads(
-        (root / "firmware" / "esp-mosaico-vibe" / "projects" / "yami" / "components" / "app_hello" / "ui" / "main.json").read_text(encoding="utf-8")
+        (ui / "main.json").read_text(encoding="utf-8")
     )
     objs = {o.get("name"): o for o in main_json["objects"] if o.get("name")}
     assert objs["town_layer"]["x"] == 0 and objs["town_layer"]["y"] == 0
     assert objs["town_layer"]["w"] == 480 and objs["town_layer"]["h"] == 480
     assert objs["town_canvas"]["x"] == 0 and objs["town_canvas"]["y"] == 0
     assert objs["town_canvas"]["w"] == 480 and objs["town_canvas"]["h"] == 480
+    for node in [main_json, *main_json["objects"]]:
+        for key in ("font", "image"):
+            if key in node:
+                assert (ui / node[key]).is_file()
 
     # Compile yami_pet_gfx.c with -Wall -Wextra -Werror to verify zero C warnings
-    c_file = root / "firmware" / "esp-mosaico-vibe" / "projects" / "yami" / "components" / "app_hello" / "yami_pet_gfx.c"
-    inc_app = root / "firmware" / "esp-mosaico-vibe" / "projects" / "yami" / "components" / "app_hello"
-    inc_gsp = root / "firmware" / "esp-mosaico-vibe" / "projects" / "yami" / "managed_components" / "espressif__esp-gsp" / "include"
+    c_file = inc_app / "yami_pet_gfx.c"
+    projects = root / "firmware" / "esp-mosaico-vibe" / "projects"
+    include_dirs = projects.glob("yami*/managed_components/espressif__esp-gsp/include")
+    inc_gsp = next(include_dirs, None)
+    if not shutil.which("clang") or inc_gsp is None:
+        pytest.skip("Clang and ESP-GSP headers are required for the renderer compilation check")
     res = subprocess.run(
         ["clang", "-fsyntax-only", "-Wall", "-Wextra", "-Werror", f"-I{inc_app}", f"-I{inc_gsp}", str(c_file)],
         capture_output=True,
@@ -243,6 +255,34 @@ def test_guardian_web_polaroid_pet_card_and_assets_served(client):
 
     r_ico = client.get("/guardian/assets/fluent3d/bone.png")
     assert r_ico.status_code == 200 and len(r_ico.content) > 500
+
+
+def test_simulate_time_requires_demo_mode(client, monkeypatch):
+    from backend.config import settings
+
+    reg = client.post(
+        "/v1/auth/register",
+        json={
+            "account": "sim_gate@example.com",
+            "password": "password123",
+            "family_name": "测试家庭",
+            "display_name": "家长",
+            "first_student_name": "小禾",
+            "first_student_grade": 4,
+        },
+    )
+    assert reg.status_code == 200
+    token = reg.json()["access_token"]
+    stu_id = reg.json()["default_student"]["id"]
+
+    monkeypatch.setattr(settings, "demo_mode", False)
+    res = client.post(
+        f"/v1/guardian/students/{stu_id}/pet/simulate-time",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"days": 7},
+    )
+    assert res.status_code == 404
+    assert res.json()["detail"] == "demo_disabled"
 
 
 

@@ -18,8 +18,9 @@ from urllib.parse import quote
 import urllib.request
 import wave
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -36,6 +37,7 @@ from backend.api.guardian import router as guardian_router
 from backend.config import settings
 from backend.db import get_db, init_db
 from backend.models import Assignment, Device, DictationSession, Family, PairingCode, Student
+from backend.reminders.service import claim_device_reminder, confirm_device_reminder_played, evaluate_reminder_delivery
 from backend.rewards.pet_service import (
     SPECIES_FOOD_SLOTS,
     TASK_COIN_REWARDS,
@@ -45,12 +47,13 @@ from backend.rewards.pet_service import (
     pet_to_dict,
     recall_pet,
 )
-from backend.services.study_calendar import as_utc
+from backend.services.study_calendar import as_utc, family_zone
 from backend.submissions.service import record_submission_evidence
 from backend.learning.dictation import (
     skill_enabled,
     voice_self_check,
     get_active_dictation,
+    get_pending_dictation,
     handle_dictation_voice_command,
     start_dictation_from_request,
 )
@@ -249,7 +252,7 @@ def api_poll_pairing(
     if exp <= datetime.now(timezone.utc):
         return {"status": "expired"}
     if pairing.consumed_at is not None and dev.family_id and dev.device_token and not dev.revoked:
-        return {
+        payload = {
             "status": "claimed",
             "device_id": dev.id,
             "family_id": dev.family_id,
@@ -257,6 +260,9 @@ def api_poll_pairing(
             "auth_version": dev.auth_version,
             "profile_epoch": dev.profile_epoch,
         }
+        db.delete(pairing)
+        db.commit()
+        return payload
     return {"status": "pending"}
 
 
@@ -331,9 +337,12 @@ def api_device_set_active_student(
 def api_device_profile_sync(
     hardware_uid: Optional[str] = None,
     x_device_token: Optional[str] = Header(default=None, alias="X-Device-Token"),
+    task_page: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ) -> dict[str, str]:
     """Lightweight LAN/Cloud sync endpoint for Mosaico to display live student names, active slot & today's pending tasks."""
+    from backend.services.camera_tool import pending_workbuddy_capture
+
     family_id, active_stu_id, active_idx, rows = _resolve_active_student(
         db, hardware_uid=hardware_uid, device_token=x_device_token
     )
@@ -359,8 +368,6 @@ def api_device_profile_sync(
                 tag = "今日作业"
             pending_labels.append(f"{subj} · {tag}")
             task_ids.append(a.id)
-            if len(pending_labels) >= 6:
-                break
 
     device = db.get(Device, db.info["active_device_id"])
     now = datetime.now(timezone.utc)
@@ -370,14 +377,16 @@ def api_device_profile_sync(
         device.profile_seen_at = now
         device.profile_seen_student_id = active_stu_id
         db.commit()
-    dictation = get_active_dictation(db, student_id=active_stu_id) if skill_enabled(db, active_stu_id, "voice-dictation") else None
+    dictation = get_pending_dictation(db, student_id=active_stu_id, family_id=family_id, now=now)
     if dictation:
         pending_labels.insert(0, f"{dictation.subject} · 语音听写")
         task_ids.insert(0, "")
-    cnt = str(len(pending_labels))
-    t0 = pending_labels[0] if len(pending_labels) > 0 else ""
-    t1 = pending_labels[1] if len(pending_labels) > 1 else ""
-    t2 = pending_labels[2] if len(pending_labels) > 2 else ""
+    page_size = 7
+    page_count = max(1, (len(pending_labels) + page_size - 1) // page_size)
+    task_page = min(task_page, page_count - 1)
+    start = task_page * page_size
+    page_labels = pending_labels[start:start + page_size]
+    page_ids = task_ids[start:start + page_size]
 
     # Mosaico embedded font-safe habitat names (all chars verified in ui/main.json obj[1] & obj[9])
     _MOSAICO_SAFE_HABITAT_CHARS = set("光园坪室小屋幻庄星暖木林梦温热草花阳雨馨 ")
@@ -406,12 +415,12 @@ def api_device_profile_sync(
         "s0": s0,
         "s1": s1,
         "active": str(active_idx),
-        "cnt": cnt,
+        "cnt": str(len(pending_labels)),
+        "task_page": str(task_page),
+        "task_pages": str(page_count),
         "dictation_id": dictation.id if dictation else "",
-        "t0": t0,
-        "t1": t1,
-        "t2": t2,
-        **{f"aid{i}": aid for i, aid in enumerate((task_ids + [""] * 3)[:3])},
+        **{f"t{i}": label for i, label in enumerate((page_labels + [""] * page_size)[:page_size])},
+        **{f"aid{i}": aid for i, aid in enumerate((page_ids + [""] * page_size)[:page_size])},
         "pbid": pbid,
         "pname": pname,
         "pbreed": pbreed,
@@ -425,7 +434,8 @@ def api_device_profile_sync(
         "pact": pact,
         "ppill": ppill,
         "hjump": str(get_pet_jump_seq(db, active_stu_id)),
-        "dchk": str(get_desk_check_seq(db, db.get(Device, db.info["active_device_id"]).hardware_uid)),
+        "dchk": str(get_desk_check_seq(db, device.hardware_uid)),
+        "camera_request_id": pending_workbuddy_capture(db, device=device, student_id=active_stu_id),
     }
 
 
@@ -697,6 +707,14 @@ def import_dingtalk_image(db, family_id, img_bytes, mime, student_id, sender_nam
     }
 
 
+def _parse_desk_check_result(raw: str) -> tuple[bool, str]:
+    result = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+    at_desk, summary = result.get("at_desk"), result.get("summary")
+    if not isinstance(at_desk, bool) or not isinstance(summary, str) or not summary.strip():
+        raise ValueError("invalid_desk_check_result")
+    return at_desk, summary.strip()
+
+
 def _call_doubao_vision_desk_check(image_bytes: bytes, mime_type: str, student_name: str) -> tuple[bool, str]:
     """Privacy-safe Vision check (Hunyuan Vision or Doubao Seed): determines ONLY study presence at desk."""
     if not settings.ark_api_key and settings.hunyuan_api_key.strip():
@@ -710,17 +728,9 @@ def _call_doubao_vision_desk_check(image_bytes: bytes, mime_type: str, student_n
         raw, _ = TencentHunyuanLLMProvider().vision_analyze(
             image_bytes, mime_type, sys_p, f"请判断{student_name}目前是否在写字台前学习。", max_tokens=96
         )
-        try:
-            j_start, j_end = raw.find("{"), raw.rfind("}")
-            if j_start >= 0 and j_end > j_start:
-                parsed = json.loads(raw[j_start : j_end + 1])
-                return bool(parsed.get("at_desk", False)), str(parsed.get("summary") or raw)
-        except Exception:
-            pass
-        at_desk = not any(k in raw for k in ("不在", "没有人", "离开", "空"))
-        return at_desk, raw or f"{student_name}当前在写字台前。"
+        return _parse_desk_check_result(raw)
     if not settings.ark_api_key:
-        return True, f"已通过摄像头确认，{student_name}当前正在写字台前学习（离线模拟）。"
+        raise RuntimeError("desk_check_provider_unavailable")
     b64 = base64.b64encode(image_bytes).decode("ascii")
     data_url = f"data:{mime_type};base64,{b64}"
     url = f"{settings.ark_base_url.rstrip('/')}/responses"
@@ -763,17 +773,7 @@ def _call_doubao_vision_desk_check(image_bytes: bytes, mime_type: str, student_n
             for c in item.get("content") or []:
                 if c.get("type") == "output_text" and c.get("text"):
                     raw += str(c["text"])
-    raw = raw.strip()
-    try:
-        j_start = raw.find("{")
-        j_end = raw.rfind("}")
-        if j_start >= 0 and j_end > j_start:
-            parsed = json.loads(raw[j_start : j_end + 1])
-            return bool(parsed.get("at_desk", False)), str(parsed.get("summary") or raw)
-    except Exception:
-        pass
-    at_desk = not any(k in raw for k in ("不在", "没有人", "离开", "空"))
-    return at_desk, raw or f"{student_name}当前在写字台前。"
+    return _parse_desk_check_result(raw)
 
 
 @app.post("/v1/devices/request-desk-check")
@@ -821,19 +821,25 @@ async def api_vision_desk_check(
     if not stu.camera_consent:
         raise HTTPException(status_code=403, detail="camera_consent_required")
 
+    active_dev = db.get(Device, db.info["active_device_id"])
+    profile_epoch = active_dev.profile_epoch
     mime = request.headers.get("content-type", "image/jpeg").split(";")[0].strip()
     if mime not in ("image/jpeg", "image/png"):
         mime = "image/jpeg"
     try:
         at_desk, summary = await asyncio.to_thread(_call_doubao_vision_desk_check, img_bytes, mime, stu.name)
-    except Exception:
-        at_desk, summary = True, f"摄像头已查看，{stu.name}正在书桌前学习。"
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="desk_check_unverified") from exc
     from backend.services.camera_tool import camera_broker
 
-    active_dev = db.get(Device, db.info.get("active_device_id")) if db.info.get("active_device_id") else None
-    hw_uid_resolved = active_dev.hardware_uid if active_dev is not None else (x_hardware_uid or "")
-    if hw_uid_resolved:
-        camera_broker.complete_request(hardware_uid=hw_uid_resolved, image_bytes=img_bytes, mime_type=mime)
+    db.expire_all()
+    _, current_student, _, _ = _resolve_active_student(db, x_hardware_uid, request.headers.get("X-Device-Token"))
+    if current_student != student_id or active_dev.profile_epoch != profile_epoch:
+        raise HTTPException(status_code=409, detail="device_profile_changed")
+    if not stu.camera_consent:
+        raise HTTPException(status_code=403, detail="camera_consent_required")
+    camera_broker.complete_request(hardware_uid=active_dev.hardware_uid, student_id=student_id,
+                                   profile_epoch=profile_epoch, image_bytes=img_bytes, mime_type=mime)
     return record_desk_check_result(db, stu.id, at_desk=at_desk, summary=summary)
 
 
@@ -846,7 +852,7 @@ async def api_device_camera_upload(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Unified device camera upload endpoint backing `capture_device_photo` Tool."""
-    from backend.services.camera_tool import camera_broker
+    from backend.services.camera_tool import WORKBUDDY_CAPTURE_PREFIX, camera_broker, complete_workbuddy_capture
     from backend.submissions.service import MAX_PHOTO_BYTES
 
     img_bytes = await _read_bounded_body(request, MAX_PHOTO_BYTES, "photo_too_large")
@@ -866,12 +872,24 @@ async def api_device_camera_upload(
 
     active_dev = db.get(Device, db.info.get("active_device_id")) if db.info.get("active_device_id") else None
     hw_uid_resolved = active_dev.hardware_uid if active_dev is not None else (x_hardware_uid or "")
-    matched_req = camera_broker.complete_request(
-        req_id=req_id,
-        hardware_uid=hw_uid_resolved or None,
-        image_bytes=img_bytes,
-        mime_type=mime,
-    )
+    if req_id and req_id.startswith(WORKBUDDY_CAPTURE_PREFIX):
+        signature = b"\x89PNG\r\n\x1a\n" if mime == "image/png" else b"\xff\xd8\xff"
+        if not img_bytes.startswith(signature):
+            raise HTTPException(status_code=400, detail="invalid_photo_format")
+        if active_dev is None or not complete_workbuddy_capture(
+            db, req_id=req_id, device=active_dev, student_id=student_id, image_bytes=img_bytes, mime_type=mime,
+        ):
+            raise HTTPException(status_code=404, detail="camera_request_not_found")
+        matched_req = req_id
+    else:
+        matched_req = camera_broker.complete_request(
+            req_id=req_id,
+            hardware_uid=hw_uid_resolved,
+            student_id=student_id,
+            profile_epoch=active_dev.profile_epoch,
+            image_bytes=img_bytes,
+            mime_type=mime,
+        )
     return {
         "uploaded": True,
         "matched_req_id": matched_req,
@@ -941,20 +959,21 @@ def handle_guardian_dingtalk_message(db: Session, family_id: str, payload: dict[
         return out
 
     # 1. Camera desk check (consent-gated unified Camera Tool -> returns real photo when captured)
-    if any(k in raw_msg for k in ("写字台", "书桌", "摄像头", "在不在学习", "看看孩子", "学习状态", "拍张照", "拍一下", "拍照")):
+    if any(k in raw_msg for k in ("写字台", "书桌", "学习桌", "摄像头", "在不在学习", "看看孩子", "学习状态", "拍张照", "拍一下", "拍照", "拍摄")):
         if stu is None or not stu.camera_consent:
             return _reply_md(
                 "未开启摄像头授权",
-                f"### 芽米安全提示\n{stu_name}尚未开启摄像头授权，请在家长端设置中打开「摄像头拍题与学习查看」后再试。",
+                f"**未开启摄像头授权**\n\n{stu_name}尚未开启摄像头授权，请在家长端「设置 → 孩子档案」打开摄像头授权后再试。",
             )
-        from backend.services.camera_tool import capture_device_photo, resolve_device_for_student
+        from backend.services.camera_tool import capture_device_photo, capture_workbuddy_photo, resolve_camera_device
 
-        dev = resolve_device_for_student(db, family_id, student_id)
+        dev = resolve_camera_device(db, family_id, student_id)
         if dev is None:
-            return _reply_md("未找到设备", f"请先将一台已绑定的设备切换到{stu_name}。")
+            return _reply_md("未找到设备", f"**未找到可用设备**\n\n请先将一台已绑定的设备切换到「{stu_name}」。")
 
         wait_sec = float(payload.get("wait_seconds", 0.3))
-        cap = capture_device_photo(
+        capture_fn = capture_workbuddy_photo if payload.get("cross_process_camera") else capture_device_photo
+        cap = capture_fn(
             db,
             family_id=family_id,
             student_id=stu.id,
@@ -965,11 +984,25 @@ def handle_guardian_dingtalk_message(db: Session, family_id: str, payload: dict[
             try:
                 at_desk, summary = _call_doubao_vision_desk_check(cap.image_bytes, cap.mime_type, stu_name)
             except Exception:
-                at_desk, summary = True, f"摄像头已查看，{stu_name}正在书桌前学习。"
+                return _reply_md(
+                    "暂时无法判断书桌状态",
+                    f"**已收到{stu_name}的抓拍**\n\n视觉分析暂时不可用，请稍后再试。",
+                )
             res = record_desk_check_result(db, stu.id, at_desk=at_desk, summary=summary)
+            captured_local = cap.captured_at[:16].replace("T", " ")
+            try:
+                dt_cap = datetime.fromisoformat(cap.captured_at.replace("Z", "+00:00"))
+                if dt_cap.tzinfo is None:
+                    dt_cap = dt_cap.replace(tzinfo=timezone.utc)
+                captured_local = dt_cap.astimezone(family_zone(db, family_id)).strftime("%Y-%m-%d %H:%M")
+            except Exception:
+                pass
             return _reply_md(
                 f"{stu_name}学习状态确认",
-                f"### {stu_name}当前学习状态\n- AI 观察：{summary}\n- 抓拍时间：{cap.captured_at}\n- 隐私说明：设备已发出柔和提示音，照片仅本次回传不长期留存。",
+                f"**{stu_name}学习状态**\n\n"
+                f"- **AI 观察**：{summary}\n"
+                f"- **抓拍时间**：{captured_local}\n\n"
+                f"> 设备已发出柔和提示音，照片仅本次回传、不长期留存。",
                 extra={
                     "photo_b64": base64.b64encode(cap.image_bytes).decode("ascii"),
                     "photo_mime": cap.mime_type,
@@ -981,12 +1014,17 @@ def handle_guardian_dingtalk_message(db: Session, family_id: str, payload: dict[
         latest = get_latest_desk_check(db, stu.id)
         if latest:
             return _reply_md(
-                "书桌学习状态",
-                f"### {stu_name}书桌状态（已发送拍照查看请求 {cap.req_id}）\n- 最近一次查看：{latest['summary']}\n- 说明：设备在线收到后会自动回传照片并更新状态。",
+                f"{stu_name}书桌状态",
+                f"**{stu_name}书桌状态**（本次未收到实时抓拍）\n\n"
+                f"- **最近一次记录**：{latest['summary']}\n"
+                f"- **排查建议**：请确认 CameraBoard 模块已插紧且桌宠当前处于空闲状态。",
             )
         return _reply_md(
-            "已触发书桌查看",
-            f"### 已向 Mosaico 发送拍照查看请求（{cap.req_id}）\n设备将发出柔和提示音并拍照回传，确认{stu_name}当前学习状态。",
+            "未收到书桌照片",
+            f"**暂未收到{stu_name}的书桌照片**\n\n"
+            f"已向 Mosaico 发起抓拍，但设备未在等待时间内回传图像，请确认：\n"
+            f"- 摄像头模块（CameraBoard）是否已插紧\n"
+            f"- 桌宠是否在线且未处于语音通话中",
         )
 
     # 2. Parent schedules a proactive Mosaico reminder (e.g. "提醒小禾 过15分钟检查英语" or "提醒 19:30 开始写数学")
@@ -1002,11 +1040,11 @@ def handle_guardian_dingtalk_message(db: Session, family_id: str, payload: dict[
             hh = max(0, min(23, int(m_abs.group(1))))
             mm = int(m_abs.group(2)) if m_abs.group(2) else 0
             mm = max(0, min(59, mm))
-            # Convert Asia/Shanghai wall-clock to UTC
-            utc_h = (hh - 8) % 24
-            due_at = now.replace(hour=utc_h, minute=mm, second=0, microsecond=0)
-            if due_at <= now:
-                due_at += timedelta(days=1)
+            local_now = now.astimezone(family_zone(db, family_id))
+            local_due = local_now.replace(hour=hh, minute=mm, second=0, microsecond=0, fold=0)
+            if local_due.astimezone(timezone.utc) <= now:
+                local_due += timedelta(days=1)
+            due_at = local_due.astimezone(timezone.utc)
             time_desc = f"{hh:02d}:{mm:02d}"
         else:
             due_at = now + timedelta(minutes=10)
@@ -1025,7 +1063,7 @@ def handle_guardian_dingtalk_message(db: Session, family_id: str, payload: dict[
         )
         return _reply_md(
             "已预约主动提醒",
-            f"### 已为{stu_name}预约 Mosaico 提醒\n- 提醒时间：{time_desc}\n- 提醒内容：{rem.anchor_label}\n- 类型：{rem.kind}",
+            f"**已为{stu_name}预约 Mosaico 提醒**\n\n- **提醒时间**：{time_desc}\n- **提醒内容**：{rem.anchor_label}\n- **类型**：{rem.kind}",
             extra={"reminder_id": rem.id},
         )
 
@@ -1043,7 +1081,7 @@ def handle_guardian_dingtalk_message(db: Session, family_id: str, payload: dict[
         )
         return _reply_md(
             "已安排次日巩固",
-            f"### 已为{stu_name}加入巩固队列\n- 知识点：{topic}\n- 方式：次日由芽米先听孩子独立口述思路再给提示",
+            f"**已为{stu_name}加入巩固队列**\n\n- **知识点**：{topic}\n- **方式**：次日由芽米先听孩子独立口述思路再给提示",
             extra={"review_id": rev.id},
         )
 
@@ -1069,7 +1107,7 @@ def handle_guardian_dingtalk_message(db: Session, family_id: str, payload: dict[
         db.commit()
         return _reply_md(
             "已布置新作业",
-            f"### 已为{stu_name}添加作业\n- 学科：{asg.subject}\n- 内容：{asg.content}",
+            f"**已为{stu_name}添加作业**\n\n- **学科**：{asg.subject}\n- **内容**：{asg.content}",
             extra={"assignment_id": asg.id},
         )
 
@@ -1089,14 +1127,14 @@ def handle_guardian_dingtalk_message(db: Session, family_id: str, payload: dict[
         db.commit()
         return _reply_md(
             "已清空作业列表",
-            f"### 已清空 {stu_name} 的 {cnt} 条历史/演示作业\n现在可以直接发黑板作业照片或文字给我，我会为您录入真实作业。",
+            f"**已清空 {stu_name} 的 {cnt} 条历史/演示作业**\n\n现在可以直接发黑板作业照片或文字给我，我会为您录入真实作业。",
         )
 
     # 4c. Parent references a photo sent in a previous message without attaching it to @bot
     if any(k in raw_msg for k in ("这是", "上面", "这张", "图片", "拍照")) and "作业" in raw_msg and len(raw_msg) <= 24:
         return _reply_md(
             "请附带作业图片一起发送",
-            f"### 收到！我还没拿到刚才那张图片\n"
+            f"**收到！我还没拿到刚才那张图片**\n\n"
             f"因为钉钉群聊安全限制，机器人只能收到 **@芽米伴学** 同一条消息里的内容（单独发的图片不会推给机器人）。\n\n"
             f"**两种最省事的发法：**\n"
             f"1. **推荐**：点开与「芽米伴学」的**单聊窗口**，直接转发黑板作业照片，我会自动 OCR 识别所有学科并录入到 **{stu_name}** 的今日作业；\n"
@@ -1132,7 +1170,7 @@ def handle_guardian_dingtalk_message(db: Session, family_id: str, payload: dict[
         )
         lines = [f"- **{p['subject']}**：{p['content']}（{p['submission_mode']}）" for p in parsed]
         perf_lines = [f"- **[{pm['category']}]** {pm['summary']}（已入库并排队写入 Graphiti 长期记忆）" for pm in perf_items]
-        sections = [f"### 已为{stu_name}同步班级群消息（新增 {res.created} 项作业 / {len(perf_items)} 条表现记忆）"]
+        sections = [f"**已为{stu_name}同步班级群消息**（新增 {res.created} 项作业 / {len(perf_items)} 条表现记忆）"]
         if lines:
             sections.append("**作业条目**\n" + "\n".join(lines))
         if perf_lines:
@@ -1161,7 +1199,7 @@ def handle_guardian_dingtalk_message(db: Session, family_id: str, payload: dict[
             assignment_id=asg.id,
             status="parent_confirmed",
         )
-        return _reply_md("已确认提交", f"### 已登记家长确认\n- 学生：{stu_name}\n- 学科：{asg.subject}（{asg.content}）\n- 状态：家长已确认提交")
+        return _reply_md("已确认提交", f"**已登记家长确认**\n\n- **学生**：{stu_name}\n- **学科**：{asg.subject}（{asg.content}）\n- **状态**：家长已确认提交")
 
     # 7. Trigger curriculum dictation
     if "听写" in raw_msg:
@@ -1174,7 +1212,7 @@ def handle_guardian_dingtalk_message(db: Session, family_id: str, payload: dict[
         )
         return _reply_md(
             "语音听写已就绪",
-            f"### 听写任务（{stu_name}）\n- 状态：{'已创建' if sess else '待补充词表'}\n- 播报：{spoken}",
+            f"**听写任务（{stu_name}）**\n\n- **状态**：{'已创建' if sess else '待补充词表'}\n- **播报**：{spoken}",
             extra={"dictation_session_id": sess.id if sess else None},
         )
 
@@ -1184,10 +1222,10 @@ def handle_guardian_dingtalk_message(db: Session, family_id: str, payload: dict[
         run_tip = "⚠️ 已离家出走（需 100 币召回）" if pd["is_runaway"] else pd["status_pill_text"]
         return _reply_md(
             f"{stu_name}的宠物小屋",
-            f"### {stu_name} · {pd['breed_cn']}「{pd['pet_name']}」\n"
-            f"- 住宿：Lv.{pd['habitat_lv']} {pd['habitat_name']}\n"
-            f"- 宠粮币：{pd['coins']} 币 · 饮食 {pd['hunger']}% · 开心 {pd['happiness']}%\n"
-            f"- 状态：{run_tip}",
+            f"**{stu_name} · {pd['breed_cn']}「{pd['pet_name']}」**\n\n"
+            f"- **住宿**：Lv.{pd['habitat_lv']} {pd['habitat_name']}\n"
+            f"- **宠粮币**：{pd['coins']} 币 · 饮食 {pd['hunger']}% · 开心 {pd['happiness']}%\n"
+            f"- **状态**：{run_tip}",
         )
 
     if any(k in raw_msg for k in ("成长", "表现", "进步", "表扬")):
@@ -1204,9 +1242,9 @@ def handle_guardian_dingtalk_message(db: Session, family_id: str, payload: dict[
             )
         )
         if not recs:
-            return _reply_md(f"{stu_name}成长记录", f"### {stu_name}近期暂无成长与表现记录")
+            return _reply_md(f"{stu_name}成长记录", f"**{stu_name}近期暂无成长与表现记录**")
         g_lines = [f"- **[{r.category}]** {r.title}（{'已核实' if r.verified else '待家长确认'}）" for r in recs]
-        return _reply_md(f"{stu_name}成长记录", f"### {stu_name}最近成长与课堂表现\n" + "\n".join(g_lines))
+        return _reply_md(f"{stu_name}成长记录", f"**{stu_name}最近成长与课堂表现**\n\n" + "\n".join(g_lines))
 
     # 9. Natural-language / multi-intent / school-notice -> Doubao Seed 2.1 + DeepSeek Agent Harness
     target_stu_obj = db.get(Student, student_id)
@@ -1226,14 +1264,14 @@ def handle_guardian_dingtalk_message(db: Session, family_id: str, payload: dict[
     # 10. Offline fallback: Today's homework progress report
     data = get_student_assignments(db, family_id=family_id, student_id=student_id, today_only=True)
     if not data.assignments:
-        return _reply_md("今日作业", f"### {stu_name}今日暂无待完成作业\n发送「转发作业：...」可直接解析班级群作业与课堂表现。")
+        return _reply_md("今日作业", f"**{stu_name}今日暂无待完成作业**\n\n发送「转发作业：...」可直接解析班级群作业与课堂表现。")
     rows_md = [
         f"- **{a.subject}**：{a.page_ref or ''} {a.content}（{'已写完' if a.completed else '进行中'} / 提交:{a.submission_status}）"
         for a in data.assignments
     ]
     return _reply_md(
         f"{stu_name}今日作业",
-        f"### {stu_name}今日作业清单（共 {len(data.assignments)} 项）\n"
+        f"**{stu_name}今日作业清单**（共 {len(data.assignments)} 项）\n\n"
         + "\n".join(rows_md)
         + "\n\n> 可回复：`转发群消息：...`、`提醒 过15分钟检查英语`、`安排复习 单位分数`、`布置作业 数学 口算20道`、`听写 第3单元第4课`、`确认提交 数学`、`宠物状态`、`成长记录`、`看看孩子在不在写字台`",
     )
@@ -1509,6 +1547,92 @@ def _synthesize_macos_chinese_tts_pcm(text: str) -> bytes:
         return b""
 
 
+def _synthesize_reminder_pcm(text: str) -> bytes:
+    from backend.providers.registry import get_voice_provider
+
+    pcm, source = get_voice_provider().synthesize_pcm(text)
+    return pcm if source != "local_chime" else b""
+
+
+@app.post("/v1/devices/reminders/claim")
+async def api_claim_device_reminder(
+    slot: int = Query(ge=0),
+    x_device_token: str = Header(alias="X-Device-Token", min_length=1, max_length=128),
+    x_hardware_uid: Optional[str] = Header(default=None, alias="X-Hardware-Uid"),
+    db: Session = Depends(get_db),
+) -> Response:
+    family_id, student_id, active_slot, _ = _resolve_active_student(db, x_hardware_uid, x_device_token)
+    if active_slot != slot:
+        return Response(status_code=204)
+    decision = claim_device_reminder(
+        db, family_id=family_id, student_id=student_id, device_id=db.info["active_device_id"],
+        now=datetime.now(timezone.utc),
+    )
+    if decision is None or decision.reminder_id is None:
+        return Response(status_code=204)
+    pcm = await asyncio.to_thread(_synthesize_reminder_pcm, decision.spoken_text)
+    if not pcm or len(pcm) % 2 or len(pcm) > 1024 * 1024:
+        raise HTTPException(status_code=503, detail="reminder_audio_unavailable")
+    db.expire_all()
+    current_family, current_student, current_slot, _ = _resolve_active_student(db, x_hardware_uid, x_device_token)
+    if (current_family, current_student, current_slot) != (family_id, student_id, slot):
+        return Response(status_code=204)
+    current = evaluate_reminder_delivery(db, reminder_id=decision.reminder_id, current_student_id=student_id)
+    if not current.deliver or current.spoken_text != decision.spoken_text:
+        return Response(status_code=204)
+    return Response(content=pcm, media_type="audio/pcm", headers={"X-Yami-Reminder-Id": decision.reminder_id})
+
+
+@app.post("/v1/devices/reminders/{reminder_id}/played")
+def api_confirm_device_reminder_played(
+    reminder_id: str,
+    x_device_token: str = Header(alias="X-Device-Token", min_length=1, max_length=128),
+    x_hardware_uid: Optional[str] = Header(default=None, alias="X-Hardware-Uid"),
+    db: Session = Depends(get_db),
+) -> Response:
+    family_id, _, _, _ = _resolve_active_student(db, x_hardware_uid, x_device_token)
+    if not confirm_device_reminder_played(
+        db, family_id=family_id, device_id=db.info["active_device_id"], reminder_id=reminder_id,
+        now=datetime.now(timezone.utc),
+    ):
+        raise HTTPException(status_code=404, detail="reminder_not_found")
+    return Response(status_code=204)
+
+
+def _synthesize_voice_pcm(text: str) -> tuple[bytes, str]:
+    pcm = b""
+    src = "local_chime"
+    if settings.tencent_secret_id and settings.tencent_secret_key:
+        try:
+            pcm = synthesize_tencent_http_pcm(
+                text=text,
+                secret_id=settings.tencent_secret_id,
+                secret_key=settings.tencent_secret_key,
+                voice_type=settings.tencent_tts_voice_type,
+                speed=0.0,
+            )
+            if pcm:
+                src = "tencent_tts"
+        except Exception:
+            pcm = b""
+    if not pcm:
+        pcm = _synthesize_macos_chinese_tts_pcm(text)
+        if pcm:
+            src = "macos_tingting_tts"
+    if not pcm:
+        from backend.providers.voice import _edge_tts_pcm, _windows_sapi_pcm
+
+        pcm = _edge_tts_pcm(text)
+        if pcm:
+            src = "edge_tts"
+        else:
+            pcm = _windows_sapi_pcm(text)
+            if pcm:
+                src = "windows_sapi_tts"
+    if not pcm:
+        pcm = _synthesize_fallback_chime_pcm(16000)
+    return pcm, src
+
 @app.post("/v1/voice/audio-turn")
 async def api_voice_audio_turn(
     request: Request,
@@ -1583,47 +1707,12 @@ async def api_voice_audio_turn(
         turn_skill = turn.skill_name
         turn_tools = turn.tool_calls
 
-    def _synth_audio_sync(text: str) -> tuple[bytes, str]:
-        pcm = b""
-        src = "local_chime"
-        if settings.tencent_secret_id and settings.tencent_secret_key:
-            try:
-                pcm = synthesize_tencent_http_pcm(
-                    text=text,
-                    secret_id=settings.tencent_secret_id,
-                    secret_key=settings.tencent_secret_key,
-                    voice_type=settings.tencent_tts_voice_type,
-                    speed=0.0,
-                )
-                if pcm:
-                    src = "tencent_tts"
-            except Exception:
-                pcm = b""
-        if not pcm:
-            pcm = _synthesize_macos_chinese_tts_pcm(text)
-            if pcm:
-                src = "macos_tingting_tts"
-        if not pcm:
-            from backend.providers.voice import _edge_tts_pcm, _windows_sapi_pcm
-
-            pcm = _edge_tts_pcm(text)
-            if pcm:
-                src = "edge_tts"
-            else:
-                pcm = _windows_sapi_pcm(text)
-                if pcm:
-                    src = "windows_sapi_tts"
-        if not pcm:
-            pcm = _synthesize_fallback_chime_pcm(16000)
-        return pcm, src
-
-    pcm_out, audio_source = await asyncio.to_thread(_synth_audio_sync, final_spoken)
+    pcm_out, audio_source = await asyncio.to_thread(_synthesize_voice_pcm, final_spoken)
 
     t_end = time.perf_counter()
     print(
         f"[YAMI_VOICE] in={len(audio_bytes)}B asr={t_asr - t_start:.2f}s llm={t_llm - t_asr:.2f}s "
-        f"tts={t_end - t_llm:.2f}s total={t_end - t_start:.2f}s provider={turn_provider} "
-        f"utterance={resolved_utterance!r} -> spoken={final_spoken!r}",
+        f"tts={t_end - t_llm:.2f}s total={t_end - t_start:.2f}s provider={turn_provider} audio={audio_source}",
         flush=True,
     )
 
@@ -1702,39 +1791,34 @@ def _call_doubao_vision_tutor(image_bytes: bytes, mime_type: str, student_name: 
     return " ".join(texts).strip()
 
 
+class DeviceAssignmentCompleteIn(BaseModel):
+    assignment_id: str = Field(min_length=1, max_length=64)
+
+
 @app.post("/v1/devices/assignments/complete")
 def api_device_complete_assignment(
-    payload: dict[str, Any],
+    payload: DeviceAssignmentCompleteIn,
     request: Request,
     x_hardware_uid: Optional[str] = Header(default=None, alias="X-Hardware-Uid"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Trust-the-child direct completion from Mosaico (button tap or Pomodoro finish, no photo proof required)."""
+    """Complete the explicit assignment selected on Mosaico."""
     family_id, student_id, _, _ = _resolve_active_student(
         db, x_hardware_uid, request.headers.get("X-Device-Token")
     )
-    asg_id = str(payload.get("assignment_id") or "").strip()
-    subject = str(payload.get("subject") or "").strip()
-    asg: Optional[Assignment] = None
-    if asg_id:
-        asg = db.scalar(
-            select(Assignment).where(
-                Assignment.id == asg_id,
-                Assignment.family_id == family_id,
-                Assignment.student_id == student_id,
-            )
+    now = datetime.now(timezone.utc)
+    asg = db.scalar(
+        select(Assignment).where(
+            Assignment.id == payload.assignment_id.strip(),
+            Assignment.family_id == family_id,
+            Assignment.student_id == student_id,
+            Assignment.expires_at > now,
         )
+    )
     if asg is None:
-        today = get_student_assignments(
-            db, family_id=family_id, student_id=student_id, subject=subject or None, today_only=True
-        )
-        target = next((a for a in today.assignments if not a.completed), None)
-        asg = db.get(Assignment, target.id) if target else None
-    if asg is None:
-        return {"ok": False, "message": "assignment_not_found", "pet_coins_gained": 0}
+        raise HTTPException(status_code=404, detail="assignment_not_found")
     from backend.services.assignments import set_assignment_completed
 
-    now = datetime.now(timezone.utc)
     coins = set_assignment_completed(db, asg, True, now)
     db.commit()
     pet = get_or_create_pet(db, family_id=family_id, student_id=student_id)
@@ -1945,23 +2029,6 @@ async def ws_full_duplex_voice(websocket: WebSocket, db: Session = Depends(get_d
                 text = ""
         return text.strip()
 
-    def _synth_clause_sync(clause: str) -> bytes:
-        pcm = b""
-        if settings.tencent_secret_id and settings.tencent_secret_key:
-            try:
-                pcm = synthesize_tencent_http_pcm(
-                    text=clause,
-                    secret_id=settings.tencent_secret_id,
-                    secret_key=settings.tencent_secret_key,
-                    voice_type=settings.tencent_tts_voice_type,
-                    speed=0.0,
-                )
-            except Exception:
-                pcm = b""
-        if not pcm:
-            pcm = _synthesize_macos_chinese_tts_pcm(clause) or _synthesize_fallback_chime_pcm(16000)
-        return pcm
-
     async def _run_turn(raw_audio: bytes, explicit_utterance: str, hw_uid: str, turn_cancel: asyncio.Event):
         try:
             with Session(bind=ws_bind, autoflush=False, autocommit=False) as req_db:
@@ -1979,11 +2046,14 @@ async def ws_full_duplex_voice(websocket: WebSocket, db: Session = Depends(get_d
             if not utterance:
                 fallback_msg = "我刚才没太听清，可以再说一遍吗？"
                 await websocket.send_json({"type": "clause", "seq": 1, "text": fallback_msg})
-                pcm = await asyncio.to_thread(_synth_clause_sync, fallback_msg)
+                pcm, source = await asyncio.to_thread(_synthesize_voice_pcm, fallback_msg)
                 if not turn_cancel.is_set():
                     await websocket.send_bytes(pcm)
                     await websocket.send_json(
-                        {"type": "turn_done", "spoken_text": fallback_msg, "provider": "asr_empty", "skill_name": "chat-companion"}
+                        {
+                            "type": "turn_done", "spoken_text": fallback_msg, "provider": "asr_empty",
+                            "skill_name": "chat-companion", "audio_available": source != "local_chime",
+                        }
                     )
                 return
 
@@ -2017,6 +2087,7 @@ async def ws_full_duplex_voice(websocket: WebSocket, db: Session = Depends(get_d
 
             seq = 0
             full_spoken: list[str] = []
+            audio_available = True
             while True:
                 if turn_cancel.is_set():
                     break
@@ -2028,7 +2099,8 @@ async def ws_full_duplex_voice(websocket: WebSocket, db: Session = Depends(get_d
                 seq += 1
                 full_spoken.append(clause)
                 await websocket.send_json({"type": "clause", "seq": seq, "text": clause})
-                pcm = await asyncio.to_thread(_synth_clause_sync, clause)
+                pcm, source = await asyncio.to_thread(_synthesize_voice_pcm, clause)
+                audio_available = audio_available and source != "local_chime"
                 if turn_cancel.is_set():
                     break
                 await websocket.send_bytes(pcm)
@@ -2043,6 +2115,7 @@ async def ws_full_duplex_voice(websocket: WebSocket, db: Session = Depends(get_d
                         "spoken_text": "".join(full_spoken),
                         "provider": "doubao_seed",
                         "skill_name": routed_skill,
+                        "audio_available": bool(full_spoken) and audio_available,
                     }
                 )
         except asyncio.CancelledError:

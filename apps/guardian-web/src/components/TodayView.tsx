@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowRight,
   BookOpen,
@@ -44,6 +44,7 @@ import {
   type PetSummary,
   type TodayResponse,
 } from "@/lib/api";
+import { useGuardianData } from "@/lib/useGuardianData";
 import { cn } from "@/lib/utils";
 
 interface TodayViewProps {
@@ -51,7 +52,6 @@ interface TodayViewProps {
   today: TodayResponse | null;
   customTasks: CustomTaskItem[];
   pet: PetSummary | null;
-  activeDates: string[];
   selectedDate: string;
   loading: boolean;
   onSelectDate: (date: string) => void;
@@ -60,6 +60,14 @@ interface TodayViewProps {
 }
 
 const SUBJECTS = ["数学", "语文", "英语", "科学", "其他"];
+const SUBMISSION_LABELS: Record<string, string> = {
+  pending: "待提交",
+  not_yet: "尚未提交",
+  child_said_done: "孩子说已交",
+  photo: "已拍照留证",
+  needs_parent: "需要家长帮交",
+  parent_confirmed: "家长已确认提交",
+};
 
 function todayIsoLocal(): string {
   const d = new Date();
@@ -74,7 +82,6 @@ export function TodayView({
   today,
   customTasks,
   pet,
-  activeDates,
   selectedDate,
   loading,
   onSelectDate,
@@ -86,6 +93,7 @@ export function TodayView({
   const [newContent, setNewContent] = useState("");
   const [newPageRef, setNewPageRef] = useState("");
   const [saving, setSaving] = useState(false);
+  const [clarifying, setClarifying] = useState<AssignmentItem | null>(null);
 
   const [customTitle, setCustomTitle] = useState("");
   const [customCadence, setCustomCadence] = useState<"once" | "daily" | "weekdays">("once");
@@ -109,30 +117,19 @@ export function TodayView({
     }
   }, [activeDate]);
 
-  const [monthActiveDates, setMonthActiveDates] = useState<string[]>(activeDates || []);
-  useEffect(() => {
-    setMonthActiveDates(activeDates || []);
-  }, [activeDates]);
-
-  useEffect(() => {
-    if (!studentId) return;
-    const ym = `${calMonth.y}-${String(calMonth.m + 1).padStart(2, "0")}`;
-    apiFetch<GrowthAnalytics>(
-      `/v1/guardian/students/${studentId}/growth/analytics?month=${encodeURIComponent(ym)}`
-    )
-      .then((res) => {
-        if (res?.monthly_calendar?.days) {
-          setMonthActiveDates(
-            res.monthly_calendar.days
-              .filter((d) => (d.homework_total || 0) > 0 || d.has_activity)
-              .map((d) => d.date)
-          );
-        }
-      })
-      .catch(() => {});
-  }, [studentId, calMonth.y, calMonth.m]);
-
-  const activeDateSet = useMemo(() => new Set<string>(monthActiveDates), [monthActiveDates]);
+  const calendarMonth = `${calMonth.y}-${String(calMonth.m + 1).padStart(2, "0")}`;
+  const loadCalendar = useCallback(async (signal: AbortSignal) => {
+    if (!today) return [];
+    const res = await apiFetch<GrowthAnalytics>(
+      `/v1/guardian/students/${studentId}/growth/analytics?month=${encodeURIComponent(calendarMonth)}`,
+      { signal }
+    );
+    return (res?.monthly_calendar?.days || [])
+      .filter((d) => (d.homework_total || 0) > 0 || d.has_activity)
+      .map((d) => d.date);
+  }, [studentId, calendarMonth, today]);
+  const monthActiveDates = useGuardianData(loadCalendar).data;
+  const activeDateSet = useMemo(() => new Set(monthActiveDates), [monthActiveDates]);
 
   const calendarCells = useMemo(() => {
     const first = new Date(calMonth.y, calMonth.m, 1);
@@ -158,6 +155,35 @@ export function TodayView({
     } catch (e) {
       onToast(e instanceof Error ? e.message : "操作失败", "err");
     }
+  }
+
+  async function confirmAssignment(item: AssignmentItem, action: "confirm-unclear" | "confirm-submission",
+                                   details?: Record<string, string | undefined>) {
+    setSaving(true);
+    try {
+      await apiFetch(`/v1/guardian/students/${studentId}/assignments/${item.id}/${action}`, {
+        method: "POST",
+        body: details && JSON.stringify(details),
+      });
+      setClarifying(null);
+      onToast(action === "confirm-submission" ? "已确认提交" : "已核对");
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "保存失败", "err");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function handleClarification(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!clarifying) return;
+    const form = new FormData(event.currentTarget);
+    void confirmAssignment(clarifying, "confirm-unclear", {
+      page_ref: String(form.get("page_ref") || "").trim() || undefined,
+      item_range: String(form.get("item_range") || "").trim() || undefined,
+      due_at: String(form.get("due_at") || "") || undefined,
+    });
   }
 
   async function deleteAssignment(item: AssignmentItem) {
@@ -256,7 +282,9 @@ export function TodayView({
   }
 
   const assignments = today?.stages?.homework ?? today?.assignments ?? [];
+  const pendingDictation = today?.pending_dictation ?? null;
   const completedCount = assignments.filter((a) => a.completed).length;
+  const totalTaskCount = assignments.length + (pendingDictation ? 1 : 0);
   const todos = today?.needs_action || [];
   const reviews = today?.stages?.review || [];
   const previews = today?.stages?.preview || [];
@@ -266,12 +294,25 @@ export function TodayView({
   const nextDayLabel = today?.timetable?.next_school_day_label || "下一上学日";
   const prepHints = today?.timetable?.prep_hints || [];
 
-  async function verifyClassPerformance(gid: string) {
+  async function cancelDictation(sessionId: string, title: string) {
+    if (!window.confirm(`确定取消听写「${title}」？取消后桌宠将不再把它计入今日待办。`)) return;
+    try {
+      await apiFetch(`/v1/guardian/dictation/${encodeURIComponent(sessionId)}`, {
+        method: "DELETE",
+      });
+      onToast("已取消该听写任务");
+      await onRefresh();
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : "取消听写失败", "err");
+    }
+  }
+
+  async function verifyClassPerformance(gid: string, isPraise: boolean) {
     try {
       await apiFetch(`/v1/guardian/students/${studentId}/growth/${gid}/verify`, {
         method: "POST",
       });
-      onToast("已确认教师表扬");
+      onToast(isPraise ? "已确认教师表扬" : "已确认教师反馈");
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "操作失败", "err");
@@ -289,8 +330,8 @@ export function TodayView({
               <h1 className="text-xl font-semibold tracking-tight">
                 {activeDate === todayStr ? "今日学习" : `历史记录 · ${activeDate}`}
               </h1>
-              <Badge variant={completedCount === assignments.length && assignments.length > 0 ? "success" : "accent"}>
-                已完成 {completedCount}/{assignments.length}
+              <Badge variant={completedCount === totalTaskCount && totalTaskCount > 0 ? "success" : "accent"}>
+                已完成 {completedCount}/{totalTaskCount}
               </Badge>
             </div>
             <p className="text-xs text-muted-foreground">
@@ -357,12 +398,54 @@ export function TodayView({
             )}
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
-            {assignments.length === 0 ? (
+            {assignments.length === 0 && !pendingDictation ? (
               <div className="rounded-lg border border-dashed border-border py-10 text-center text-sm text-muted-foreground">
                 暂无作业记录，可在钉钉转发班级群作业或点击右上角「补录作业」
               </div>
             ) : (
-              assignments.map((item) => (
+              <>
+                {pendingDictation && (
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-border bg-card p-3.5 transition-colors hover:border-border/90">
+                    <div className="flex flex-col gap-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant="accent">{pendingDictation.subject}</Badge>
+                        <Badge variant="outline">语音听写</Badge>
+                        <Badge variant="warning">
+                          <Clock className="size-3" />
+                          {pendingDictation.received_at
+                            ? "听写进行中"
+                            : pendingDictation.delivered_at
+                            ? "桌宠已接收"
+                            : "待完成"}
+                        </Badge>
+                      </div>
+                      <p className="text-sm leading-relaxed break-words">
+                        {pendingDictation.title}（共 {pendingDictation.word_count} 词）
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          window.location.hash = "#/skills";
+                        }}
+                      >
+                        查看听写
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="text-muted-foreground hover:text-destructive size-8"
+                        onClick={() => cancelDictation(pendingDictation.session_id, pendingDictation.title)}
+                        title="取消听写"
+                      >
+                        <Trash2 className="size-4" />
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                {assignments.map((item) => (
                 <div
                   key={item.id}
                   className={cn(
@@ -396,6 +479,9 @@ export function TodayView({
                           待完成
                         </Badge>
                       )}
+                      {item.submission_status && SUBMISSION_LABELS[item.submission_status] && (
+                        <Badge variant="outline">{SUBMISSION_LABELS[item.submission_status]}</Badge>
+                      )}
                     </div>
                     <p
                       className={cn(
@@ -406,7 +492,7 @@ export function TodayView({
                       {item.content}
                     </p>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <Button
                       variant={item.completed ? "outline" : "default"}
                       size="sm"
@@ -424,6 +510,11 @@ export function TodayView({
                         </>
                       )}
                     </Button>
+                    {item.completed && item.submission_status &&
+                     !["none", "parent_confirmed", "needs_parent"].includes(item.submission_status) && (
+                      <Button variant="outline" size="sm" disabled={saving}
+                              onClick={() => confirmAssignment(item, "confirm-submission")}>确认已交</Button>
+                    )}
                     <Button
                       variant="ghost"
                       size="icon"
@@ -435,7 +526,8 @@ export function TodayView({
                     </Button>
                   </div>
                 </div>
-              ))
+                ))}
+              </>
             )}
           </CardContent>
         </Card>
@@ -451,14 +543,33 @@ export function TodayView({
               {todos.map((t) => (
                 <div
                   key={t.id}
-                  className="flex items-center justify-between gap-3 rounded-lg border border-border p-3"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-3"
                 >
                   <p className={cn("text-sm", t.completed && "line-through text-muted-foreground")}>
                     {t.content}
                   </p>
-                  <Button variant="outline" size="sm" onClick={() => toggleAssignment(t)}>
-                    {t.completed ? "已处理" : "标记已办"}
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {t.subject === "家校通知" ? (
+                      <Button variant="outline" size="sm" disabled={saving || t.completed}
+                              onClick={() => confirmAssignment(t, "confirm-unclear")}>
+                        {t.completed ? "已处理" : "标记已办"}
+                      </Button>
+                    ) : (
+                      <>
+                        {t.needs_parent_confirm && (
+                          <Button variant="outline" size="sm" disabled={saving} onClick={() => setClarifying(t)}>
+                            核对作业
+                          </Button>
+                        )}
+                        {t.submission_status === "needs_parent" && (
+                          <Button variant="outline" size="sm" disabled={saving}
+                                  onClick={() => confirmAssignment(t, "confirm-submission")}>
+                            确认已交
+                          </Button>
+                        )}
+                      </>
+                    )}
+                  </div>
                 </div>
               ))}
             </CardContent>
@@ -470,7 +581,7 @@ export function TodayView({
           <Card>
             <CardHeader>
               <CardTitle>今日教师反馈</CardTitle>
-              <CardDescription>来自钉钉班级群的课堂表扬与反馈</CardDescription>
+            <CardDescription>课堂表扬与学习反馈</CardDescription>
             </CardHeader>
             <CardContent className="flex flex-col gap-2.5">
               {classPerformances.map((cp) => (
@@ -485,8 +596,12 @@ export function TodayView({
                   {cp.verified ? (
                     <Badge variant="success">已确认</Badge>
                   ) : (
-                    <Button variant="outline" size="sm" onClick={() => verifyClassPerformance(cp.id)}>
-                      确认表扬
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => verifyClassPerformance(cp.id, cp.category === "teacher_praise")}
+                    >
+                      {cp.category === "teacher_praise" ? "确认表扬" : "确认反馈"}
                     </Button>
                   )}
                 </div>
@@ -800,6 +915,26 @@ export function TodayView({
       </aside>
 
       {/* Add Assignment Dialog */}
+      <Dialog open={clarifying !== null} onOpenChange={(open) => { if (!open) setClarifying(null); }}>
+        {clarifying && (
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>核对作业</DialogTitle>
+              <DialogDescription>{clarifying.unclear_reason || clarifying.content}</DialogDescription>
+            </DialogHeader>
+            <form className="flex flex-col gap-3" onSubmit={handleClarification}>
+              <Label htmlFor="clarify-page">页码或单元</Label>
+              <Input id="clarify-page" name="page_ref" defaultValue={clarifying.page_ref ?? ""} maxLength={64} />
+              <Label htmlFor="clarify-range">题目范围</Label>
+              <Input id="clarify-range" name="item_range" defaultValue={clarifying.item_range ?? ""} maxLength={128} />
+              <Label htmlFor="clarify-due">截止时间（家庭时区）</Label>
+              <Input id="clarify-due" name="due_at" type="datetime-local" />
+              <Button type="submit" disabled={saving}>保存核对结果</Button>
+            </form>
+          </DialogContent>
+        )}
+      </Dialog>
+
       <Dialog open={addOpen} onOpenChange={setAddOpen}>
         <DialogContent>
           <DialogHeader>

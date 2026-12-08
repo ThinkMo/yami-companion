@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from urllib.parse import unquote
+
 from backend.learning.dictation import (
     complete_dictation_self_check,
     dictation_action,
@@ -113,6 +115,52 @@ def test_guardian_natural_dictation_and_hardware_audio_turn(client):
     assert audio_resp.headers["x-yami-audio-in-bytes"] == str(len(fake_pcm))
 
 
+def test_device_screen_and_voice_both_report_pending_dictation(client, db_session, monkeypatch):
+    from backend.api import main as api_main
+
+    monkeypatch.setattr(api_main, "_synthesize_macos_chinese_tts_pcm", lambda text: b"\x00\x00" * 1600)
+    session, _ = start_dictation_from_request(
+        db_session,
+        family_id="fam_a",
+        student_id="stu_he",
+        utterance="听写第3单元第4课组词",
+        source="parent_guardian",
+    )
+    assert session is not None
+    headers = {"X-Hardware-Uid": "mosaico-dictation-count"}
+    profile = client.get("/v1/devices/profile-sync", params={"hardware_uid": headers["X-Hardware-Uid"]})
+    profile.raise_for_status()
+    assert profile.json()["cnt"] == "1"
+    assert profile.json()["t0"] == "语文 · 语音听写"
+    assert profile.json()["aid0"] == ""
+
+    question = "今天有什么作业"
+    response = client.post("/v1/voice/audio-turn", params={"utterance": question}, headers=headers)
+    response.raise_for_status()
+    spoken = unquote(response.headers["x-yami-spoken-text"])
+    assert "1项语文听写待完成" in spoken
+    assert "没有同步到作业" not in spoken
+
+    with client.websocket_connect("/v1/ws/voice", headers=headers) as ws:
+        ws.send_json({"type": "end_of_turn", "utterance": question})
+        assert ws.receive_json() == {"type": "transcript", "text": question}
+        assert "1项语文听写待完成" in ws.receive_json()["text"]
+        assert ws.receive_bytes()
+        assert "1项语文听写待完成" in ws.receive_json()["spoken_text"]
+
+    response = client.post("/v1/voice/audio-turn", params={"utterance": "语文作业是什么"}, headers=headers)
+    response.raise_for_status()
+    assert "1项语文听写待完成" in unquote(response.headers["x-yami-spoken-text"])
+
+    client.patch("/v1/guardian/students/stu_he/skills/voice-dictation", json={"enabled": False}).raise_for_status()
+    profile = client.get("/v1/devices/profile-sync", params={"hardware_uid": headers["X-Hardware-Uid"]})
+    profile.raise_for_status()
+    assert profile.json()["cnt"] == "0"
+    response = client.post("/v1/voice/audio-turn", params={"utterance": question}, headers=headers)
+    response.raise_for_status()
+    assert "没有同步到作业" in unquote(response.headers["x-yami-spoken-text"])
+
+
 def test_explicit_multiline_word_list_dictation_from_dingtalk(client):
     msg = (
         "就是听写一下词语；第 17 组：\n\n崇山峻岭\n\n盘旋\n\n扩建\n\n"
@@ -141,3 +189,127 @@ def test_explicit_multiline_word_list_dictation_from_dingtalk(client):
     assert rbody["found"] is True
     assert rbody["word_count"] == 5
     assert "崇山峻岭" in rbody["spoken_text"]
+
+
+def test_guardian_today_syncs_pending_dictation_and_cancel(client, db_session):
+    session, _ = start_dictation_from_request(
+        db_session,
+        family_id="fam_a",
+        student_id="stu_he",
+        utterance="听写第3单元第4课组词",
+        source="parent_guardian",
+    )
+    assert session is not None
+
+    headers = {"X-Family-Id": "fam_a"}
+    today_res = client.get("/v1/guardian/students/stu_he/today", headers=headers)
+    today_res.raise_for_status()
+    pd_item = today_res.json()["pending_dictation"]
+    assert pd_item is not None
+    assert pd_item["session_id"] == session.id
+    assert pd_item["subject"] == "语文"
+    assert pd_item["word_count"] == len(session.words)
+
+    profile = client.get("/v1/devices/profile-sync", params={"hardware_uid": "mosaico-today-dict"})
+    profile.raise_for_status()
+    assert profile.json()["cnt"] == "1"
+
+    other_day = client.get(
+        "/v1/guardian/students/stu_he/today",
+        params={"target_date": "2026-01-01"},
+        headers=headers,
+    )
+    other_day.raise_for_status()
+    assert other_day.json()["pending_dictation"] is None
+
+    # Pausing voice-dictation skill excludes it from both Guardian /today and device profile-sync
+    client.patch(
+        "/v1/guardian/students/stu_he/skills/voice-dictation",
+        headers=headers,
+        json={"enabled": False},
+    ).raise_for_status()
+    assert client.get("/v1/guardian/students/stu_he/today", headers=headers).json()["pending_dictation"] is None
+    assert client.get("/v1/devices/profile-sync", params={"hardware_uid": "mosaico-today-dict"}).json()["cnt"] == "0"
+
+    # Re-enabling restores both
+    client.patch(
+        "/v1/guardian/students/stu_he/skills/voice-dictation",
+        headers=headers,
+        json={"enabled": True},
+    ).raise_for_status()
+    assert client.get("/v1/guardian/students/stu_he/today", headers=headers).json()["pending_dictation"]["session_id"] == session.id
+    assert client.get("/v1/devices/profile-sync", params={"hardware_uid": "mosaico-today-dict"}).json()["cnt"] == "1"
+
+    # Cross-family cancel with a real second family's JWT is rejected (404)
+    reg_b = client.post(
+        "/v1/auth/register",
+        json={
+            "account": "dict_other_fam@example.com",
+            "password": "password123",
+            "family_name": "邻居家",
+            "display_name": "邻居家长",
+            "first_student_name": "天天",
+            "first_student_grade": 4,
+        },
+    )
+    reg_b.raise_for_status()
+    tok_b = reg_b.json()["access_token"]
+    cross = client.delete(
+        f"/v1/guardian/dictation/{session.id}",
+        headers={"Authorization": f"Bearer {tok_b}"},
+    )
+    assert cross.status_code == 404
+
+    # Owning family cancels -> disappears from both /today and profile-sync
+    cancelled = client.delete(f"/v1/guardian/dictation/{session.id}", headers=headers)
+    cancelled.raise_for_status()
+    assert cancelled.json() == {"session_id": session.id, "status": "cancelled"}
+    assert client.get("/v1/guardian/students/stu_he/today", headers=headers).json()["pending_dictation"] is None
+    assert client.get("/v1/devices/profile-sync", params={"hardware_uid": "mosaico-today-dict"}).json()["cnt"] == "0"
+
+
+def test_stale_previous_day_dictation_excluded_from_today_and_voice(client, db_session):
+    from datetime import timedelta
+    from backend.learning.dictation import get_active_dictation, utcnow
+    from backend.services.assignments import route_voice_assignment_query
+
+    session, _ = start_dictation_from_request(
+        db_session,
+        family_id="fam_a",
+        student_id="stu_he",
+        utterance="听写第3单元第4课组词",
+        source="parent_guardian",
+    )
+    assert session is not None
+    session.created_at = utcnow() - timedelta(days=2)
+    db_session.commit()
+
+    # Stale past-day dictation must not show in device profile-sync, Guardian today, or active voice control
+    profile = client.get("/v1/devices/profile-sync", params={"hardware_uid": "mosaico-stale-dict"})
+    profile.raise_for_status()
+    assert profile.json()["cnt"] == "0"
+    assert profile.json()["dictation_id"] == ""
+
+    today_res = client.get("/v1/guardian/students/stu_he/today", headers={"X-Family-Id": "fam_a"})
+    today_res.raise_for_status()
+    assert today_res.json()["pending_dictation"] is None
+
+    assert get_active_dictation(db_session, student_id="stu_he") is None
+
+    _, spoken, _, _, _ = route_voice_assignment_query(
+        db_session, family_id="fam_a", student_id="stu_he", utterance="今天有什么作业"
+    )
+    assert "听写待完成" not in spoken
+
+    # Explicitly recalling that past-day dictation starts a fresh session for today
+    fresh, intro = start_dictation_from_request(
+        db_session,
+        family_id="fam_a",
+        student_id="stu_he",
+        utterance="开始听写第3单元第4课组词",
+        source="student_initiated",
+    )
+    assert fresh is not None and fresh.id != session.id
+    assert "均匀" in intro
+    assert client.get("/v1/guardian/students/stu_he/today", headers={"X-Family-Id": "fam_a"}).json()["pending_dictation"]["session_id"] == fresh.id
+    assert client.get("/v1/devices/profile-sync", params={"hardware_uid": "mosaico-stale-dict"}).json()["cnt"] == "1"

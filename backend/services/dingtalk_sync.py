@@ -12,6 +12,7 @@ from backend.models import Assignment, AssignmentRevision, DingTalkSyncState, Gr
 from backend.reminders.service import dispatch_parent_dingtalk_alert
 from backend.schemas import DingTalkBatchIn, DingTalkSyncResult
 from backend.services.study_calendar import as_utc
+from backend.services.task_ingestion import find_same_day_duplicate, lock_student_assignment_writes
 
 
 def utcnow() -> datetime:
@@ -37,6 +38,8 @@ def ingest_dingtalk_batch(
     student = db.get(Student, batch.student_id)
     if student is None or student.family_id != batch.family_id:
         raise PermissionError("student_outside_family")
+    if batch.auth_status == "ok":
+        lock_student_assignment_writes(db, batch.family_id, batch.student_id)
 
     sync_state = db.scalar(
         select(DingTalkSyncState).where(
@@ -172,6 +175,29 @@ def ingest_dingtalk_batch(
             skipped_duplicate += 1
             continue
 
+        subject = msg.subject or batch.authorized_teachers[msg.sender_id]
+        # Link the first teacher source to an equivalent local entry. Keep the
+        # original row, its history and any work the child or guardian recorded.
+        local_candidates = list(db.scalars(select(Assignment).where(
+            Assignment.family_id == batch.family_id,
+            Assignment.student_id == batch.student_id,
+            Assignment.subject == subject,
+            Assignment.source_conversation_id.in_(("guardian_manual", "workbuddy_mcp")),
+        ).order_by(Assignment.published_at, Assignment.id)))
+        local_entry = find_same_day_duplicate(
+            db, family_id=batch.family_id, student_id=batch.student_id, subject=subject,
+            content=msg.content, published_at=published_at, page_ref=msg.page_ref,
+            item_range=msg.item_range, candidates=local_candidates,
+        )
+        if local_entry is not None:
+            local_entry.source_conversation_id = batch.conversation_id
+            local_entry.source_message_id = msg.message_id
+            local_entry.sender_id = msg.sender_id
+            local_entry.sender_name = msg.sender_name
+            db.flush()
+            skipped_duplicate += 1
+            continue
+
         # Case 3: New assignment
         expires_at = (due_at or now) + timedelta(days=7)
         assignment = Assignment(
@@ -182,7 +208,7 @@ def ingest_dingtalk_batch(
             source_message_id=msg.message_id,
             sender_id=msg.sender_id,
             sender_name=msg.sender_name,
-            subject=msg.subject or batch.authorized_teachers[msg.sender_id],
+            subject=subject,
             content=msg.content,
             page_ref=msg.page_ref,
             item_range=msg.item_range,

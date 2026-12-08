@@ -14,15 +14,7 @@ def queue_desk_check(db: Session, hardware_uid: str = "mosaico-yami-s31") -> int
     """Stateless PostgreSQL-backed desk-check trigger sequence per device."""
     dev = db.scalar(select(Device).where(Device.hardware_uid == hardware_uid))
     if dev is None:
-        dev = Device(
-            id=f"dev_{uuid.uuid4().hex[:10]}",
-            family_id="fam_a",
-            hardware_uid=hardware_uid,
-            desk_check_seq=1,
-        )
-        db.add(dev)
-        db.commit()
-        return 1
+        raise ValueError("device_not_found")
     dev.desk_check_seq = int(dev.desk_check_seq or 0) + 1
     db.commit()
     return dev.desk_check_seq
