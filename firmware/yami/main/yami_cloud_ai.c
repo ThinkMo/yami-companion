@@ -131,13 +131,9 @@ static void ai_ensure_history_locked(void)
     }
 }
 
-void yami_cloud_ai_init(void)
+#ifndef YAMI_HOST_TEST
+static bool ensure_cloud_ai_mutex(void)
 {
-#ifdef YAMI_HOST_TEST
-    pthread_mutex_lock(&s_cloud_ai_mutex);
-    ai_ensure_history_locked();
-    pthread_mutex_unlock(&s_cloud_ai_mutex);
-#else
     if (!s_cloud_ai_mutex) {
         SemaphoreHandle_t created = xSemaphoreCreateMutex();
         portENTER_CRITICAL(&s_init_spin);
@@ -150,7 +146,18 @@ void yami_cloud_ai_init(void)
             vSemaphoreDelete(created);
         }
     }
-    if (s_cloud_ai_mutex && xSemaphoreTake(s_cloud_ai_mutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
+    return s_cloud_ai_mutex != NULL;
+}
+#endif
+
+void yami_cloud_ai_init(void)
+{
+#ifdef YAMI_HOST_TEST
+    pthread_mutex_lock(&s_cloud_ai_mutex);
+    ai_ensure_history_locked();
+    pthread_mutex_unlock(&s_cloud_ai_mutex);
+#else
+    if (ensure_cloud_ai_mutex() && xSemaphoreTake(s_cloud_ai_mutex, portMAX_DELAY) == pdTRUE) {
         ai_ensure_history_locked();
         xSemaphoreGive(s_cloud_ai_mutex);
     }
@@ -159,11 +166,11 @@ void yami_cloud_ai_init(void)
 
 bool yami_cloud_ai_lock(int timeout_ms)
 {
-    yami_cloud_ai_init();
 #ifdef YAMI_HOST_TEST
     pthread_mutex_lock(&s_cloud_ai_mutex);
     if (!s_cloud_ai_locked) {
         s_cloud_ai_locked = true;
+        ai_ensure_history_locked();
         pthread_mutex_unlock(&s_cloud_ai_mutex);
         return true;
     }
@@ -176,6 +183,7 @@ bool yami_cloud_ai_lock(int timeout_ms)
             pthread_cond_wait(&s_cloud_ai_cond, &s_cloud_ai_mutex);
         }
         s_cloud_ai_locked = true;
+        ai_ensure_history_locked();
         pthread_mutex_unlock(&s_cloud_ai_mutex);
         return true;
     }
@@ -194,17 +202,22 @@ bool yami_cloud_ai_lock(int timeout_ms)
     }
     if (!s_cloud_ai_locked) {
         s_cloud_ai_locked = true;
+        ai_ensure_history_locked();
         pthread_mutex_unlock(&s_cloud_ai_mutex);
         return true;
     }
     pthread_mutex_unlock(&s_cloud_ai_mutex);
     return false;
 #else
-    if (!s_cloud_ai_mutex) {
+    if (!ensure_cloud_ai_mutex()) {
         return false;
     }
     TickType_t ticks = (timeout_ms < 0) ? portMAX_DELAY : pdMS_TO_TICKS((uint32_t)timeout_ms);
-    return xSemaphoreTake(s_cloud_ai_mutex, ticks) == pdTRUE;
+    if (xSemaphoreTake(s_cloud_ai_mutex, ticks) != pdTRUE) {
+        return false;
+    }
+    ai_ensure_history_locked();
+    return true;
 #endif
 }
 
@@ -643,6 +656,19 @@ static esp_err_t ai_bounded_http_event_cb(esp_http_client_event_t *evt)
 {
     ai_bounded_rx_t *rx = (ai_bounded_rx_t *)evt->user_data;
     if (!rx) {
+        return ESP_OK;
+    }
+    if (evt->event_id == HTTP_EVENT_REDIRECT) {
+        free(rx->buf);
+        rx->buf = NULL;
+        rx->len = 0U;
+        rx->cap = 0U;
+        rx->aborted_size = false;
+        rx->aborted_oom = false;
+        return ESP_OK;
+    }
+    int status = evt->client ? esp_http_client_get_status_code(evt->client) : 0;
+    if (status >= 300 && status < 400) {
         return ESP_OK;
     }
     if (evt->event_id == HTTP_EVENT_ON_HEADER) {
@@ -1111,7 +1137,7 @@ static esp_err_t ai_vision_jpeg_locked(
     free(resp);
 
     const cJSON *content = cJSON_GetObjectItemCaseSensitive(msg, "content");
-    const char *raw_txt = cJSON_IsString(content) ? content->valuestring : "";
+    const char *raw_txt = (cJSON_IsString(content) && content->valuestring) ? content->valuestring : "";
     bool allow_direct = is_submission || is_desk_check;
     ai_apply_voice_output_safety(raw_txt, allow_direct, out_spoken, spoken_cap);
     cJSON_Delete(root);
@@ -1247,6 +1273,22 @@ static esp_err_t ai_capture_camera_jpeg(uint8_t **out_jpeg, size_t *out_size)
 #endif
 }
 
+static void ai_write_tool_json_safe(
+    cJSON *res,
+    char *out_tool_json,
+    size_t out_cap,
+    const char *fallback_json
+)
+{
+    if (!out_tool_json || out_cap == 0U) {
+        return;
+    }
+    if (res && cJSON_PrintPreallocated(res, out_tool_json, (int)out_cap, 0)) {
+        return;
+    }
+    ai_utf8_copy_safe(out_tool_json, out_cap, fallback_json ? fallback_json : "{\"ok\":false}");
+}
+
 static void ai_execute_capture_photo_tool(
     const yami_config_t *cfg,
     const cJSON *args,
@@ -1257,10 +1299,17 @@ static void ai_execute_capture_photo_tool(
 {
     const char *purpose = "question";
     const char *hint = "";
+    bool invalid_purpose = false;
     if (cJSON_IsObject(args)) {
         const cJSON *p = cJSON_GetObjectItemCaseSensitive(args, "purpose");
-        if (cJSON_IsString(p) && p->valuestring && p->valuestring[0]) {
-            purpose = p->valuestring;
+        if (p != NULL) {
+            if (cJSON_IsString(p) && p->valuestring) {
+                if (p->valuestring[0]) {
+                    purpose = p->valuestring;
+                }
+            } else if (!cJSON_IsNull(p)) {
+                invalid_purpose = true;
+            }
         }
         const cJSON *h = cJSON_GetObjectItemCaseSensitive(args, "hint");
         if (cJSON_IsString(h) && h->valuestring) {
@@ -1268,14 +1317,28 @@ static void ai_execute_capture_photo_tool(
         }
     }
 
-    bool is_desk = (strcmp(purpose, "desk_check") == 0);
+    bool is_question = !invalid_purpose && (strcasecmp(purpose, "question") == 0);
+    bool is_desk = !invalid_purpose && (strcasecmp(purpose, "desk_check") == 0);
+    if (!is_question && !is_desk) {
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "allowed", false);
+        cJSON_AddBoolToObject(res, "captured", false);
+        cJSON_AddStringToObject(res, "error", "invalid_purpose");
+        cJSON_AddStringToObject(res, "message", "不支持的拍照用途，请指定 question 或 desk_check。");
+        ai_write_tool_json_safe(res, out_tool_json, out_cap,
+                                "{\"allowed\":false,\"captured\":false,\"error\":\"invalid_purpose\"}");
+        cJSON_Delete(res);
+        return;
+    }
+
     if (is_desk && !cfg->desk_chk_ok) {
         cJSON *res = cJSON_CreateObject();
         cJSON_AddBoolToObject(res, "allowed", false);
         cJSON_AddBoolToObject(res, "captured", false);
         cJSON_AddStringToObject(res, "error", "camera_consent_required");
         cJSON_AddStringToObject(res, "message", "书桌查看权限尚未开启，请先在家长配置页开启授权。");
-        (void)cJSON_PrintPreallocated(res, out_tool_json, (int)out_cap, 0);
+        ai_write_tool_json_safe(res, out_tool_json, out_cap,
+                                "{\"allowed\":false,\"captured\":false,\"error\":\"camera_consent_required\"}");
         cJSON_Delete(res);
         return;
     }
@@ -1289,7 +1352,8 @@ static void ai_execute_capture_photo_tool(
         cJSON_AddBoolToObject(res, "allowed", true);
         cJSON_AddBoolToObject(res, "captured", false);
         cJSON_AddStringToObject(res, "message", "暂时没拍到画面，请把作业本对准摄像头再试一次。");
-        (void)cJSON_PrintPreallocated(res, out_tool_json, (int)out_cap, 0);
+        ai_write_tool_json_safe(res, out_tool_json, out_cap,
+                                "{\"allowed\":true,\"captured\":false}");
         cJSON_Delete(res);
         return;
     }
@@ -1316,9 +1380,13 @@ static void ai_execute_capture_photo_tool(
     cJSON_AddBoolToObject(res, "allowed", true);
     cJSON_AddBoolToObject(res, "captured", true);
     cJSON_AddStringToObject(res, "purpose", is_desk ? "desk_check" : "question");
-    cJSON_AddStringToObject(res, "hint_text", vis_reply);
     cJSON_AddStringToObject(res, "message", vis_reply);
-    (void)cJSON_PrintPreallocated(res, out_tool_json, (int)out_cap, 0);
+    ai_write_tool_json_safe(
+        res, out_tool_json, out_cap,
+        is_desk
+            ? "{\"allowed\":true,\"captured\":true,\"purpose\":\"desk_check\"}"
+            : "{\"allowed\":true,\"captured\":true,\"purpose\":\"question\"}"
+    );
     cJSON_Delete(res);
 }
 
@@ -1560,7 +1628,7 @@ esp_err_t yami_cloud_ai_voice_turn(
         for (int idx = 0; idx < tc_count; idx++) {
             const cJSON *tc = cJSON_GetArrayItem(tcalls, idx);
             const cJSON *tc_id_item = cJSON_GetObjectItemCaseSensitive(tc, "id");
-            const char *tc_id = (cJSON_IsString(tc_id_item) && tc_id_item->valuestring[0])
+            const char *tc_id = (cJSON_IsString(tc_id_item) && tc_id_item->valuestring && tc_id_item->valuestring[0])
                                 ? tc_id_item->valuestring
                                 : "call_0";
             const cJSON *fn = cJSON_GetObjectItemCaseSensitive(tc, "function");
@@ -1580,7 +1648,7 @@ esp_err_t yami_cloud_ai_voice_turn(
             cJSON *tr_obj = cJSON_Parse(tool_reply);
             if (tr_obj) {
                 const cJSON *m = cJSON_GetObjectItemCaseSensitive(tr_obj, "message");
-                if (cJSON_IsString(m) && m->valuestring[0]) {
+                if (cJSON_IsString(m) && m->valuestring && m->valuestring[0]) {
                     ai_utf8_copy_safe(last_tool_msg, sizeof(last_tool_msg), m->valuestring);
                 }
                 cJSON_Delete(tr_obj);
@@ -1961,7 +2029,7 @@ esp_err_t yami_cloud_ai_dingtalk_turn(
     }
 
     const cJSON *content = cJSON_GetObjectItemCaseSensitive(msg, "content");
-    const char *raw_txt = cJSON_IsString(content) ? content->valuestring : "";
+    const char *raw_txt = (cJSON_IsString(content) && content->valuestring) ? content->valuestring : "";
     ai_execute_dingtalk_plan(raw_txt, out_reply_md, md_cap, out_wants_desk_check);
     cJSON_Delete(root);
     final_err = ESP_OK;

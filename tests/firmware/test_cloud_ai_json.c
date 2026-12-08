@@ -496,6 +496,40 @@ static void test_voice_camera_question_and_desk_check_gate(void)
     assert(strstr(dc_tool_out, "camera_consent_required") != NULL);
     cJSON_Delete(dc_req);
 
+    /* 1b. Non-canonical "DESK_CHECK" MUST NOT bypass desk_chk_ok == false */
+    mock_http_reset(&http);
+    mock_http_push(&http, 0, 200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,"
+        "\"tool_calls\":[{\"id\":\"call_dc_upper\",\"type\":\"function\","
+        "\"function\":{\"name\":\"capture_device_photo\",\"arguments\":\"{\\\"purpose\\\":\\\"DESK_CHECK\\\"}\"}}]}}]}");
+    mock_http_push(&http, 0, 200, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"书桌授权尚未开启。\"}}]}");
+    assert(yami_cloud_ai_voice_turn(&cfg, 0, "检查书桌", true, spoken, sizeof(spoken), &cap, &status) == ESP_OK);
+    assert(cam.calls == 0);
+    assert(cap == false);
+    cJSON *dcu_req = cJSON_Parse(http.bodies[1]);
+    cJSON *dcu_msgs = cJSON_GetObjectItemCaseSensitive(dcu_req, "messages");
+    const char *dcu_tool_out = cJSON_GetObjectItemCaseSensitive(
+        cJSON_GetArrayItem(dcu_msgs, cJSON_GetArraySize(dcu_msgs) - 1), "content")->valuestring;
+    assert(strstr(dcu_tool_out, "camera_consent_required") != NULL);
+    cJSON_Delete(dcu_req);
+
+    /* 1c. Unrecognized "unknown_purpose" MUST be rejected without calling camera */
+    mock_http_reset(&http);
+    mock_http_push(&http, 0, 200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,"
+        "\"tool_calls\":[{\"id\":\"call_unk\",\"type\":\"function\","
+        "\"function\":{\"name\":\"capture_device_photo\",\"arguments\":\"{\\\"purpose\\\":\\\"unknown_purpose\\\"}\"}}]}}]}");
+    mock_http_push(&http, 0, 200, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"不支持该拍照类型。\"}}]}");
+    assert(yami_cloud_ai_voice_turn(&cfg, 0, "随便拍张照", true, spoken, sizeof(spoken), &cap, &status) == ESP_OK);
+    assert(cam.calls == 0);
+    assert(cap == false);
+    cJSON *unk_req = cJSON_Parse(http.bodies[1]);
+    cJSON *unk_msgs = cJSON_GetObjectItemCaseSensitive(unk_req, "messages");
+    const char *unk_tool_out = cJSON_GetObjectItemCaseSensitive(
+        cJSON_GetArrayItem(unk_msgs, cJSON_GetArraySize(unk_msgs) - 1), "content")->valuestring;
+    assert(strstr(unk_tool_out, "invalid_purpose") != NULL);
+    cJSON_Delete(unk_req);
+
     /* 2. purpose="question" MUST work even when desk_chk_ok == false */
     mock_http_reset(&http);
     mock_http_push(&http, 0, 200,
