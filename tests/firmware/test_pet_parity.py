@@ -192,3 +192,18 @@ def test_migration_v1_python_interop(engine_bin: Path, tmp_path: Path):
         assert any(p["breed"] == "sakura_fox" and p["pet_name"] == "桃桃" for p in rt_bundle["pets"])
         assert len(rt_bundle["assignments"]) == 1
         assert len(rt_bundle["learner_memories"]) == 1
+
+        # Also verify 36-char UUID student_id survives C migration roundtrip
+        uuid_sid = "550e8400-e29b-41d4-a716-446655440000"
+        py_bundle["students"][0]["id"] = uuid_sid
+        py_bundle["pets"][0]["student_id"] = uuid_sid
+        py_bundle["assignments"][0]["student_id"] = uuid_sid
+        py_bundle["learner_memories"][0]["student_id"] = uuid_sid
+        uuid_path = tmp_path / "uuid_bundle.json"
+        uuid_path.write_text(json.dumps(py_bundle, ensure_ascii=False), encoding="utf-8")
+        rt_uuid = subprocess.run([str(engine_bin), "--cli", "roundtrip", str(uuid_path)], capture_output=True, text=True)
+        assert rt_uuid.returncode == 0, rt_uuid.stderr
+        rt_u_bundle = json.loads(rt_uuid.stdout)
+        assert any(p["breed"] == "sakura_fox" and p["pet_name"] == "桃桃" for p in rt_u_bundle["pets"])
+        assert len(rt_u_bundle["assignments"]) == 1
+        assert len(rt_u_bundle["learner_memories"]) == 1

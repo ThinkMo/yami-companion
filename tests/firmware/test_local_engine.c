@@ -525,6 +525,162 @@ static void test_migration_roundtrip_and_ui_spy(void)
     cleanup_dir(dir2);
 }
 
+static void test_pre_sntp_clock_and_sync_jump(void)
+{
+    char dir[128];
+    make_temp_dir(dir, sizeof(dir));
+    assert(yami_storage_init(dir) == ESP_OK);
+
+    /* Simulate ESP32 boot before SNTP sync (uptime = 120s -> 1970-01-01 08:02 UTC+8) */
+    yami_local_host_set_time(120LL);
+    assert(yami_local_init("state.json") == ESP_OK);
+
+    char *pj0 = yami_local_export_pet_json(0);
+    cJSON *p0 = cJSON_Parse(pj0);
+    assert(!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(p0, "is_runaway")));
+    assert(cJSON_GetObjectItemCaseSensitive(p0, "hunger")->valueint == 88);
+    assert(cJSON_GetObjectItemCaseSensitive(p0, "happiness")->valueint == 92);
+    cJSON_Delete(p0);
+    free(pj0);
+
+    /* Tick decay before SNTP must be ignored */
+    yami_local_tick_pet_decay(120LL);
+
+    /* Routine matching before SNTP must be skipped even if local hh:mm happens to be 08:02 */
+    char reply[512] = {0};
+    assert(yami_local_execute_action(
+        "{\"type\":\"create_routine\",\"title\":\"早读\",\"time_hhmm\":\"08:02\",\"days_of_week\":[1,2,3,4,5,6,7]}",
+        "web", true, reply, sizeof(reply)));
+    char rtitle[64] = {0}, rid[64] = {0};
+    assert(yami_local_check_due_routines(120LL, rtitle, sizeof(rtitle), rid, sizeof(rid)) == 0);
+
+    /* Feed & complete task pre-SNTP must not store 1970 dates or trigger runaway on sync */
+    assert(yami_local_execute_action(
+        "{\"type\":\"feed_pet\",\"food\":\"能量星果\"}",
+        "voice", true, reply, sizeof(reply)));
+    yami_local_on_hardware_pet_feed(0);
+    assert(yami_local_execute_action(
+        "{\"type\":\"add_assignment\",\"subject\":\"数学\",\"content\":\"口算练习\"}",
+        "web", true, reply, sizeof(reply)));
+    char *asg_s = yami_local_export_assignments_json(0);
+    cJSON *asg_r = cJSON_Parse(asg_s);
+    cJSON *asg0 = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(asg_r, "assignments"), 0);
+    const char *dymd = cJSON_GetObjectItemCaseSensitive(asg0, "date_ymd")->valuestring;
+    assert(strncmp(dymd, "1970-", 5) != 0);
+    char aid_copy[64];
+    snprintf(aid_copy, sizeof(aid_copy), "%s", cJSON_GetObjectItemCaseSensitive(asg0, "id")->valuestring);
+    cJSON_Delete(asg_r);
+    free(asg_s);
+
+    int hw_coins = 0;
+    assert(yami_local_on_hardware_task_complete(aid_copy, &hw_coins));
+    assert(hw_coins == 20);
+
+    /* SNTP jumps from 120s to 1765000000LL -> must re-anchor cleanly with NO false runaway */
+    yami_local_host_set_time(1765000000LL);
+    yami_local_tick_pet_decay(1765000000LL);
+
+    char *pj1 = yami_local_export_pet_json(0);
+    cJSON *p1 = cJSON_Parse(pj1);
+    assert(!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(p1, "is_runaway")));
+    assert(cJSON_GetObjectItemCaseSensitive(p1, "hunger")->valueint == 100);
+    assert(cJSON_GetObjectItemCaseSensitive(p1, "happiness")->valueint == 100);
+    assert(cJSON_GetObjectItemCaseSensitive(p1, "action_state")->valueint != 3);
+    cJSON_Delete(p1);
+    free(pj1);
+
+    /* 1h later still healthy */
+    yami_local_tick_pet_decay(1765003600LL);
+    char *pj2 = yami_local_export_pet_json(0);
+    cJSON *p2 = cJSON_Parse(pj2);
+    assert(!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(p2, "is_runaway")));
+    cJSON_Delete(p2);
+    free(pj2);
+
+    cleanup_dir(dir);
+}
+
+static void test_migration_uuid_36_utf8_pomo_and_large_json(void)
+{
+    char dir[128];
+    make_temp_dir(dir, sizeof(dir));
+    assert(yami_storage_init(dir) == ESP_OK);
+    yami_local_host_set_time(1765161600LL);
+    assert(yami_local_init("state.json") == ESP_OK);
+    yami_local_host_reset_ui_spy();
+
+    const char *uuid_bundle =
+        "{"
+        "\"schema_version\":1,"
+        "\"bundle_id\":\"bnd_uuid_test\","
+        "\"students\":[{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"name\":\"小禾\",\"grade\":4,\"textbook_version\":\"人教版\"}],"
+        "\"pets\":[{\"student_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"species\":\"tech\",\"breed\":\"sakura_fox\",\"pet_name\":\"桃桃\",\"coins\":180,\"hunger\":90,\"happiness\":95,\"habitat_lv\":2,\"level\":2,\"exp\":10}],"
+        "\"assignments\":[{\"id\":\"asg_uuid_1\",\"student_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"subject\":\"数学\",\"content\":\"第3单元小数乘法计算专项练习巩固提升与订正\",\"published_at\":\"2025-12-08T02:40:00+00:00\"}],"
+        "\"learner_memories\":[{\"id\":\"mem_uuid_1\",\"student_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"kind\":\"preference\",\"summary\":\"喜欢先做数学计算题\"}]"
+        "}";
+    assert(yami_local_import_migration_v1(uuid_bundle) == ESP_OK);
+
+    char *pjson = yami_local_export_pet_json(0);
+    cJSON *pr = cJSON_Parse(pjson);
+    assert(strcmp(cJSON_GetObjectItemCaseSensitive(pr, "breed")->valuestring, "sakura_fox") == 0);
+    assert(cJSON_GetObjectItemCaseSensitive(pr, "coins")->valueint == 180);
+    cJSON_Delete(pr);
+    free(pjson);
+
+    char *ajson = yami_local_export_assignments_json(0);
+    cJSON *ar = cJSON_Parse(ajson);
+    assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(ar, "assignments")) == 1);
+    cJSON_Delete(ar);
+    free(ajson);
+
+    char *ctx = yami_local_build_llm_context_json();
+    cJSON *cr = cJSON_Parse(ctx);
+    assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(cr, "memories")) == 1);
+    cJSON_Delete(cr);
+    free(ctx);
+
+    /* Pomodoro title truncation must preserve valid UTF-8 */
+    char reply[512] = {0};
+    assert(yami_local_execute_action(
+        "{\"type\":\"start_assignment_pomodoro\",\"subject\":\"数学\",\"minutes\":25}",
+        "voice", true, reply, sizeof(reply)));
+    const yami_local_ui_spy_t *spy = yami_local_host_get_ui_spy();
+    assert(spy->pomodoro_calls == 1);
+    assert(has_valid_utf8(spy->pomo_title));
+
+    /* Stress large serialization (> 16KB) to cover cJSON_PrintPreallocated growth */
+    for (int i = 0; i < 29; i++) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd),
+                 "{\"type\":\"add_assignment\",\"subject\":\"语文\",\"content\":\"第%02d课课文朗读背诵与生字抄写练习巩固拓展提高内容加长测试序列%04d\"}",
+                 i + 1, i * 111);
+        assert(yami_local_execute_action(cmd, "web", true, reply, sizeof(reply)));
+    }
+    for (int i = 0; i < 19; i++) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd),
+                 "{\"type\":\"add_memory\",\"summary\":\"记忆条%02d：每天坚持先复习错题再完成当日数学和英语阅读练习\"}",
+                 i + 1);
+        assert(yami_local_execute_action(cmd, "web", true, reply, sizeof(reply)));
+    }
+    for (int i = 0; i < 15; i++) {
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd),
+                 "{\"type\":\"create_routine\",\"title\":\"每日固定学习作息提醒任务第%02d项\",\"time_hhmm\":\"18:%02d\"}",
+                 i + 1, i);
+        assert(yami_local_execute_action(cmd, "web", true, reply, sizeof(reply)));
+    }
+    char *big_bundle = yami_local_export_migration_v1();
+    assert(big_bundle != NULL && strlen(big_bundle) > 10000);
+    cJSON *br = cJSON_Parse(big_bundle);
+    assert(br != NULL);
+    assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(br, "assignments")) == 30);
+    cJSON_Delete(br);
+    free(big_bundle);
+
+    cleanup_dir(dir);
+}
+
 static int cli_breeds(void)
 {
     char dir[128];
@@ -744,6 +900,8 @@ int main(int argc, char **argv)
     test_routines_scheduling();
     test_memory_fifo_and_utf8_cap();
     test_migration_roundtrip_and_ui_spy();
+    test_pre_sntp_clock_and_sync_jump();
+    test_migration_uuid_36_utf8_pomo_and_large_json();
     printf("ALL_LOCAL_ENGINE_TESTS_PASSED\n");
     return 0;
 }

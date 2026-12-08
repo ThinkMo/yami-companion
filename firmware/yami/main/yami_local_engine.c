@@ -22,6 +22,7 @@
 
 #define YAMI_DEFAULT_STATE_PATH "/storage/state.json"
 #define YAMI_DEFAULT_EPOCH      1765161600LL
+#define YAMI_MIN_SYNCED_EPOCH   1700000000LL
 
 typedef struct {
     char id[32];
@@ -87,7 +88,7 @@ typedef struct {
 } local_memory_t;
 
 typedef struct {
-    char id[32];
+    char id[65];
     char name[32];
     int grade;
     char textbook_version[32];
@@ -219,6 +220,10 @@ static pthread_mutex_t s_engine_mutex = PTHREAD_MUTEX_INITIALIZER;
 static yami_local_ui_spy_t s_ui_spy;
 static int64_t s_host_time_override = -1;
 
+static void ensure_engine_mutex(void)
+{
+}
+
 static void engine_lock(void)
 {
     pthread_mutex_lock(&s_engine_mutex);
@@ -231,12 +236,28 @@ static void engine_unlock(void)
 #else
 static const char *TAG = "yami_local";
 static SemaphoreHandle_t s_engine_mutex = NULL;
+static portMUX_TYPE s_mutex_init_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void ensure_engine_mutex(void)
+{
+    if (s_engine_mutex) {
+        return;
+    }
+    SemaphoreHandle_t created = xSemaphoreCreateMutex();
+    portENTER_CRITICAL(&s_mutex_init_lock);
+    if (!s_engine_mutex) {
+        s_engine_mutex = created;
+        created = NULL;
+    }
+    portEXIT_CRITICAL(&s_mutex_init_lock);
+    if (created) {
+        vSemaphoreDelete(created);
+    }
+}
 
 static void engine_lock(void)
 {
-    if (!s_engine_mutex) {
-        s_engine_mutex = xSemaphoreCreateMutex();
-    }
+    ensure_engine_mutex();
     if (s_engine_mutex) {
         xSemaphoreTake(s_engine_mutex, portMAX_DELAY);
     }
@@ -260,31 +281,29 @@ static void *engine_alloc(size_t sz)
 #endif
 }
 
-static char *engine_strdup_psram(const char *s)
-{
-    if (!s) {
-        return NULL;
-    }
-    size_t len = strlen(s);
-    char *copy = (char *)engine_alloc(len + 1);
-    if (copy) {
-        memcpy(copy, s, len + 1);
-    }
-    return copy;
-}
-
-static char *print_cjson_psram(cJSON *root)
+static char *print_cjson_psram_cap(cJSON *root, size_t initial_cap)
 {
     if (!root) {
         return NULL;
     }
-    char *raw = cJSON_PrintUnformatted(root);
-    if (!raw) {
-        return NULL;
+    size_t cap = initial_cap > 256 ? initial_cap : 256;
+    while (cap <= 524288U) {
+        char *buf = (char *)engine_alloc(cap);
+        if (!buf) {
+            return NULL;
+        }
+        if (cJSON_PrintPreallocated(root, buf, (int)cap, false)) {
+            return buf;
+        }
+        free(buf);
+        cap *= 2U;
     }
-    char *psram = engine_strdup_psram(raw);
-    cJSON_free(raw);
-    return psram;
+    return NULL;
+}
+
+static char *print_cjson_psram(cJSON *root)
+{
+    return print_cjson_psram_cap(root, 4096);
 }
 
 static int64_t get_now_epoch(void)
@@ -296,6 +315,19 @@ static int64_t get_now_epoch(void)
 #endif
     time_t t = time(NULL);
     return (int64_t)t;
+}
+
+static int64_t get_effective_now_epoch(bool *out_synced, int64_t *out_care_epoch)
+{
+    int64_t raw = get_now_epoch();
+    bool synced = (raw >= YAMI_MIN_SYNCED_EPOCH);
+    if (out_synced) {
+        *out_synced = synced;
+    }
+    if (out_care_epoch) {
+        *out_care_epoch = synced ? raw : 0;
+    }
+    return synced ? raw : YAMI_DEFAULT_EPOCH;
 }
 
 static int round_half_even_nonneg(double val)
@@ -609,15 +641,16 @@ static int match_food_idx(const char *raw, const char *species)
 
 static bool pet_apply_time_decay(local_pet_t *pet, int64_t now_epoch)
 {
-    if (!pet || now_epoch <= 0) {
+    if (!pet || now_epoch < YAMI_MIN_SYNCED_EPOCH) {
         return false;
     }
     bool changed = false;
-    if (pet->last_care_at <= 0) {
+    if (pet->last_care_at < YAMI_MIN_SYNCED_EPOCH) {
         pet->last_care_at = now_epoch;
-        changed = true;
+        pet->last_decay_at = now_epoch;
+        return true;
     }
-    if (pet->last_decay_at <= 0) {
+    if (pet->last_decay_at < YAMI_MIN_SYNCED_EPOCH) {
         pet->last_decay_at = pet->last_care_at;
         changed = true;
     }
@@ -667,8 +700,11 @@ static int pet_compute_action_state(const local_pet_t *pet, int64_t now_epoch,
                                     const char **out_key, const char **out_pill,
                                     char *pill_buf, size_t pill_cap, double *out_unattended_h)
 {
-    int64_t care = (pet->last_care_at > 0) ? pet->last_care_at : now_epoch;
-    int64_t unattended_sec = (now_epoch > care) ? (now_epoch - care) : 0;
+    int64_t unattended_sec = 0;
+    if (now_epoch >= YAMI_MIN_SYNCED_EPOCH && pet->last_care_at >= YAMI_MIN_SYNCED_EPOCH &&
+        now_epoch > pet->last_care_at) {
+        unattended_sec = now_epoch - pet->last_care_at;
+    }
     double unattended_hours = (double)unattended_sec / 3600.0;
     if (out_unattended_h) {
         *out_unattended_h = (double)round_half_even_nonneg(unattended_hours * 10.0) / 10.0;
@@ -1002,13 +1038,13 @@ static esp_err_t save_state_locked(void)
     if (!root) {
         return ESP_ERR_NO_MEM;
     }
-    char *raw = cJSON_PrintUnformatted(root);
+    char *raw = print_cjson_psram_cap(root, 16384);
     cJSON_Delete(root);
     if (!raw) {
         return ESP_ERR_NO_MEM;
     }
     esp_err_t err = yami_storage_write_atomic(s_state_path, raw, strlen(raw));
-    cJSON_free(raw);
+    free(raw);
     return err;
 }
 
@@ -1716,6 +1752,28 @@ static int complete_assignment_locked(local_student_t *stu, local_assignment_t *
 
 /* ==================== Pet Economy Operations ==================== */
 
+static void write_cjson_to_reply(cJSON *obj, char *out_reply, size_t reply_cap, const char *fallback)
+{
+    if (!obj) {
+        if (out_reply && reply_cap > 0) {
+            copy_str_safe(out_reply, reply_cap, fallback ? fallback : "");
+        }
+        return;
+    }
+    if (out_reply && reply_cap > 0) {
+        if (!cJSON_PrintPreallocated(obj, out_reply, (int)reply_cap, false)) {
+            char *tmp = print_cjson_psram_cap(obj, 4096);
+            if (tmp) {
+                copy_str_safe(out_reply, reply_cap, tmp);
+                free(tmp);
+            } else {
+                copy_str_safe(out_reply, reply_cap, fallback ? fallback : "");
+            }
+        }
+    }
+    cJSON_Delete(obj);
+}
+
 static void set_reply_json(char *out_reply, size_t reply_cap, bool ok, const char *message,
                            const char *extra_key, int extra_val, const local_pet_t *pet)
 {
@@ -1733,14 +1791,7 @@ static void set_reply_json(char *out_reply, size_t reply_cap, bool ok, const cha
         cJSON_AddNumberToObject(obj, "habitat_lv", pet->habitat_lv);
         cJSON_AddBoolToObject(obj, "is_runaway", pet->is_runaway);
     }
-    char *raw = cJSON_PrintUnformatted(obj);
-    cJSON_Delete(obj);
-    if (raw) {
-        copy_str_safe(out_reply, reply_cap, raw);
-        cJSON_free(raw);
-    } else {
-        snprintf(out_reply, reply_cap, "%s", message ? message : "");
-    }
+    write_cjson_to_reply(obj, out_reply, reply_cap, message);
 }
 
 static bool pet_adopt_locked(local_student_t *stu, const char *breed_raw, const char *nickname,
@@ -1807,8 +1858,9 @@ static bool pet_feed_idx_locked(local_student_t *stu, int food_idx, int64_t now_
     pet->exp += f->exp + bonus;
     copy_str_safe(pet->last_food, sizeof(pet->last_food), f->name);
     copy_str_safe(pet->last_action_kind, sizeof(pet->last_action_kind), "feed");
-    pet->last_care_at = now_epoch;
-    pet->last_decay_at = now_epoch;
+    int64_t care_ts = (now_epoch >= YAMI_MIN_SYNCED_EPOCH) ? now_epoch : 0;
+    pet->last_care_at = care_ts;
+    pet->last_decay_at = care_ts;
 
     bool leveled_up = false;
     while (pet->exp >= pet->level * 50) {
@@ -1839,8 +1891,9 @@ static bool pet_play_locked(local_student_t *stu, int64_t now_epoch, char *out_r
     if (pet->happiness > 100) pet->happiness = 100;
     pet->exp += 10;
     copy_str_safe(pet->last_action_kind, sizeof(pet->last_action_kind), "play");
-    pet->last_care_at = now_epoch;
-    pet->last_decay_at = now_epoch;
+    int64_t care_ts = (now_epoch >= YAMI_MIN_SYNCED_EPOCH) ? now_epoch : 0;
+    pet->last_care_at = care_ts;
+    pet->last_decay_at = care_ts;
     snprintf(pet->last_event_text, sizeof(pet->last_event_text),
              "%s开心地蹭蹭你的手心，开心得直冒小爱心！", pet->pet_name);
     set_reply_json(out_reply, reply_cap, true, pet->last_event_text, NULL, 0, pet);
@@ -1877,8 +1930,9 @@ static bool pet_upgrade_locked(local_student_t *stu, int64_t now_epoch, char *ou
     pet->habitat_lv++;
     pet->happiness = 100;
     copy_str_safe(pet->last_action_kind, sizeof(pet->last_action_kind), "upgrade");
-    pet->last_care_at = now_epoch;
-    pet->last_decay_at = now_epoch;
+    int64_t care_ts = (now_epoch >= YAMI_MIN_SYNCED_EPOCH) ? now_epoch : 0;
+    pet->last_care_at = care_ts;
+    pet->last_decay_at = care_ts;
     snprintf(pet->last_event_text, sizeof(pet->last_event_text),
              "把小窝升级成了「%s」，%s开心极了！",
              habitat_name_for(pet->species, pet->habitat_lv), pet->pet_name);
@@ -1908,8 +1962,9 @@ static bool pet_recall_locked(local_student_t *stu, int64_t now_epoch, char *out
     pet->hunger = 65;
     pet->happiness = 75;
     copy_str_safe(pet->last_action_kind, sizeof(pet->last_action_kind), "recall");
-    pet->last_care_at = now_epoch;
-    pet->last_decay_at = now_epoch;
+    int64_t care_ts = (now_epoch >= YAMI_MIN_SYNCED_EPOCH) ? now_epoch : 0;
+    pet->last_care_at = care_ts;
+    pet->last_decay_at = care_ts;
     snprintf(pet->last_event_text, sizeof(pet->last_event_text),
              "花费%d枚宠粮币把%s接回家啦！它扑进你怀里直摇尾巴！",
              YAMI_PET_RECALL_COST, pet->pet_name);
@@ -2371,6 +2426,7 @@ static bool memory_add_locked(local_student_t *stu, const char *kind, const char
 
 esp_err_t yami_local_init(const char *state_path)
 {
+    ensure_engine_mutex();
     engine_lock();
     if (!s_state) {
         s_state = (yami_local_state_t *)engine_alloc(sizeof(yami_local_state_t));
@@ -2386,10 +2442,8 @@ esp_err_t yami_local_init(const char *state_path)
         copy_str_safe(s_state_path, sizeof(s_state_path), YAMI_DEFAULT_STATE_PATH);
     }
 
-    int64_t now_epoch = get_now_epoch();
-    if (now_epoch < 1700000000LL) {
-        now_epoch = 0;
-    }
+    int64_t raw_now = get_now_epoch();
+    int64_t care_epoch = (raw_now >= YAMI_MIN_SYNCED_EPOCH) ? raw_now : 0;
 
     char *raw = NULL;
     size_t len = 0;
@@ -2398,7 +2452,7 @@ esp_err_t yami_local_init(const char *state_path)
     if (rerr == ESP_OK && raw != NULL) {
         cJSON *root = cJSON_Parse(raw);
         if (root) {
-            loaded = state_from_cjson(root, s_state, now_epoch);
+            loaded = state_from_cjson(root, s_state, care_epoch);
             cJSON_Delete(root);
         }
         free(raw);
@@ -2408,7 +2462,7 @@ esp_err_t yami_local_init(const char *state_path)
 #ifndef YAMI_HOST_TEST
         ESP_LOGW(TAG, "Initializing clean default state at %s (rerr=0x%x)", s_state_path, rerr);
 #endif
-        init_default_state_locked(s_state, now_epoch);
+        init_default_state_locked(s_state, care_epoch);
         (void)save_state_locked();
     }
 
@@ -2516,8 +2570,10 @@ bool yami_local_execute_action(const char *action_json, const char *source, bool
         return false;
     }
 
-    int64_t now_epoch = get_now_epoch();
-    if (now_epoch <= 0) now_epoch = YAMI_DEFAULT_EPOCH;
+    bool time_synced = false;
+    int64_t care_epoch = 0;
+    int64_t now_epoch = get_effective_now_epoch(&time_synced, &care_epoch);
+    int64_t pet_now = time_synced ? now_epoch : 0;
     char today_ymd[16];
     format_ymd(now_epoch, s_state->tz_offset_min, today_ymd, sizeof(today_ymd));
 
@@ -2545,25 +2601,15 @@ bool yami_local_execute_action(const char *action_json, const char *source, bool
             cJSON_AddBoolToObject(item, "completed", a->completed);
             cJSON_AddItemToArray(arr, item);
         }
-        char *s = cJSON_PrintUnformatted(res);
-        cJSON_Delete(res);
-        if (s && out_reply && reply_cap > 0) {
-            copy_str_safe(out_reply, reply_cap, s);
-            cJSON_free(s);
-        }
+        write_cjson_to_reply(res, out_reply, reply_cap, "");
         ok = true;
     } else if (strcmp(atype, "get_pet_status") == 0) {
-        if (pet_apply_time_decay(&stu->pet, now_epoch)) {
+        if (pet_apply_time_decay(&stu->pet, pet_now)) {
             mutated = true;
         }
-        cJSON *pobj = pet_to_cjson(stu, now_epoch);
+        cJSON *pobj = pet_to_cjson(stu, pet_now);
         cJSON_AddBoolToObject(pobj, "ok", true);
-        char *s = cJSON_PrintUnformatted(pobj);
-        cJSON_Delete(pobj);
-        if (s && out_reply && reply_cap > 0) {
-            copy_str_safe(out_reply, reply_cap, s);
-            cJSON_free(s);
-        }
+        write_cjson_to_reply(pobj, out_reply, reply_cap, "");
         ok = true;
     } else if (strcmp(atype, "list_family_students") == 0) {
         cJSON *res = cJSON_CreateObject();
@@ -2578,12 +2624,7 @@ bool yami_local_execute_action(const char *action_json, const char *source, bool
             cJSON_AddBoolToObject(sobj, "is_current", i == s_state->active_slot);
             cJSON_AddItemToArray(arr, sobj);
         }
-        char *s = cJSON_PrintUnformatted(res);
-        cJSON_Delete(res);
-        if (s && out_reply && reply_cap > 0) {
-            copy_str_safe(out_reply, reply_cap, s);
-            cJSON_free(s);
-        }
+        write_cjson_to_reply(res, out_reply, reply_cap, "");
         ok = true;
     } else if (strcmp(atype, "get_review_queue") == 0) {
         cJSON *res = cJSON_CreateObject();
@@ -2598,12 +2639,7 @@ bool yami_local_execute_action(const char *action_json, const char *source, bool
             }
         }
         cJSON_AddNumberToObject(res, "count", cJSON_GetArraySize(arr));
-        char *s = cJSON_PrintUnformatted(res);
-        cJSON_Delete(res);
-        if (s && out_reply && reply_cap > 0) {
-            copy_str_safe(out_reply, reply_cap, s);
-            cJSON_free(s);
-        }
+        write_cjson_to_reply(res, out_reply, reply_cap, "");
         ok = true;
     } else if (strcmp(atype, "start_assignment_pomodoro") == 0) {
         const char *subj = json_str_alt(args, root, "subject");
@@ -2616,10 +2652,15 @@ bool yami_local_execute_action(const char *action_json, const char *source, bool
         local_assignment_t *target = find_assignment_for_complete(stu, aid, subj, idx_1b);
         if (target) {
             copy_str_safe(pomo_id, sizeof(pomo_id), target->id);
-            snprintf(pomo_title, sizeof(pomo_title), "%.16s · %.24s", target->subject, target->content);
+            char subj_clip[17], cont_clip[25];
+            utf8_truncate(subj_clip, sizeof(subj_clip), target->subject, 16);
+            utf8_truncate(cont_clip, sizeof(cont_clip), target->content, 24);
+            snprintf(pomo_title, sizeof(pomo_title), "%s · %s", subj_clip, cont_clip);
         } else {
             pomo_id[0] = '\0';
-            snprintf(pomo_title, sizeof(pomo_title), "%.16s专注番茄钟", (subj && subj[0]) ? subj : "");
+            char subj_clip[17];
+            utf8_truncate(subj_clip, sizeof(subj_clip), (subj && subj[0]) ? subj : "", 16);
+            snprintf(pomo_title, sizeof(pomo_title), "%s专注番茄钟", subj_clip);
         }
         need_pomo = true;
         char msg[128];
@@ -2770,7 +2811,7 @@ bool yami_local_execute_action(const char *action_json, const char *source, bool
             set_reply_json(out_reply, reply_cap, false, "学生槽位无效。", NULL, 0, NULL);
         } else {
             if (tslot >= s_state->student_count) {
-                init_default_pet(&s_state->students[tslot].pet, now_epoch);
+                init_default_pet(&s_state->students[tslot].pet, care_epoch);
                 snprintf(s_state->students[tslot].id, sizeof(s_state->students[tslot].id), "stu_%d", tslot);
                 copy_str_safe(s_state->students[tslot].dictation.status, sizeof(s_state->students[tslot].dictation.status), "idle");
                 s_state->student_count = tslot + 1;
@@ -2789,10 +2830,11 @@ bool yami_local_execute_action(const char *action_json, const char *source, bool
         }
     } else if (strcmp(atype, "adopt_pet") == 0) {
         const char *breed = json_str_alt(args, root, "breed");
-        char num_buf[8];
+        char num_buf[16];
         if (!breed) {
             int bid = -1;
-            if (json_has_int_alt(args, root, "breed_id", &bid)) {
+            if (json_has_int_alt(args, root, "breed_id", &bid) &&
+                bid >= 0 && bid < YAMI_PET_BREED_COUNT) {
                 snprintf(num_buf, sizeof(num_buf), "%d", bid);
                 breed = num_buf;
             } else {
@@ -2801,7 +2843,7 @@ bool yami_local_execute_action(const char *action_json, const char *source, bool
         }
         const char *nick = json_str_alt(args, root, "nickname");
         if (!nick) nick = json_str_alt(args, root, "pet_name");
-        ok = pet_adopt_locked(stu, breed, nick, now_epoch, out_reply, reply_cap);
+        ok = pet_adopt_locked(stu, breed, nick, pet_now, out_reply, reply_cap);
         mutated = ok;
     } else if (strcmp(atype, "feed_pet") == 0) {
         int fslot = -1;
@@ -2814,16 +2856,16 @@ bool yami_local_execute_action(const char *action_json, const char *source, bool
             if (!food) food = json_str_alt(args, root, "food_name");
             fidx = match_food_idx(food, stu->pet.species);
         }
-        ok = pet_feed_idx_locked(stu, fidx, now_epoch, out_reply, reply_cap);
+        ok = pet_feed_idx_locked(stu, fidx, pet_now, out_reply, reply_cap);
         mutated = true; /* decay may also have changed state */
     } else if (strcmp(atype, "play_with_pet") == 0) {
-        ok = pet_play_locked(stu, now_epoch, out_reply, reply_cap);
+        ok = pet_play_locked(stu, pet_now, out_reply, reply_cap);
         mutated = true;
     } else if (strcmp(atype, "upgrade_pet_habitat") == 0) {
-        ok = pet_upgrade_locked(stu, now_epoch, out_reply, reply_cap);
+        ok = pet_upgrade_locked(stu, pet_now, out_reply, reply_cap);
         mutated = true;
     } else if (strcmp(atype, "recall_pet") == 0) {
-        ok = pet_recall_locked(stu, now_epoch, out_reply, reply_cap);
+        ok = pet_recall_locked(stu, pet_now, out_reply, reply_cap);
         mutated = true;
     } else if (strcmp(atype, "start_dictation") == 0 || strcmp(atype, "start_curriculum_dictation") == 0) {
         ok = dictation_start_locked(stu, args, root, now_epoch, out_reply, reply_cap);
@@ -2861,7 +2903,7 @@ bool yami_local_execute_action(const char *action_json, const char *source, bool
     ui_snapshot_t snap;
     memset(&snap, 0, sizeof(snap));
     if (mutated) {
-        snapshot_ui_locked(&snap, now_epoch);
+        snapshot_ui_locked(&snap, pet_now);
     }
     app_hello_handle_t ctrl = s_ctrl;
     engine_unlock();
@@ -2904,19 +2946,20 @@ void yami_local_on_hardware_pet_feed(int food_slot)
         engine_unlock();
         return;
     }
-    int64_t now_epoch = get_now_epoch();
-    if (now_epoch <= 0) now_epoch = YAMI_DEFAULT_EPOCH;
+    bool time_synced = false;
+    (void)get_effective_now_epoch(&time_synced, NULL);
+    int64_t pet_now = time_synced ? get_now_epoch() : 0;
     char reply[256];
     if (stu->pet.is_runaway || food_slot == 99) {
-        (void)pet_recall_locked(stu, now_epoch, reply, sizeof(reply));
+        (void)pet_recall_locked(stu, pet_now, reply, sizeof(reply));
     } else {
         int clamped = (food_slot >= 0 && food_slot <= 2) ? food_slot : 0;
         int fidx = k_species_food_indices[species_idx_from_str(stu->pet.species)][clamped];
-        (void)pet_feed_idx_locked(stu, fidx, now_epoch, reply, sizeof(reply));
+        (void)pet_feed_idx_locked(stu, fidx, pet_now, reply, sizeof(reply));
     }
     (void)save_state_locked();
     ui_snapshot_t snap;
-    snapshot_ui_locked(&snap, now_epoch);
+    snapshot_ui_locked(&snap, pet_now);
     app_hello_handle_t ctrl = s_ctrl;
     engine_unlock();
     push_ui_snapshot(ctrl, &snap);
@@ -2931,8 +2974,9 @@ bool yami_local_on_hardware_task_complete(const char *asg_id, int *out_coins)
         engine_unlock();
         return false;
     }
-    int64_t now_epoch = get_now_epoch();
-    if (now_epoch <= 0) now_epoch = YAMI_DEFAULT_EPOCH;
+    bool time_synced = false;
+    int64_t now_epoch = get_effective_now_epoch(&time_synced, NULL);
+    int64_t pet_now = time_synced ? now_epoch : 0;
 
     local_assignment_t *target = find_assignment_for_complete(stu, asg_id, NULL, -1);
     bool completed = false;
@@ -2944,7 +2988,7 @@ bool yami_local_on_hardware_task_complete(const char *asg_id, int *out_coins)
     }
     if (out_coins) *out_coins = coins;
     ui_snapshot_t snap;
-    snapshot_ui_locked(&snap, now_epoch);
+    snapshot_ui_locked(&snap, pet_now);
     app_hello_handle_t ctrl = s_ctrl;
     engine_unlock();
 
@@ -2957,7 +3001,7 @@ bool yami_local_on_hardware_task_complete(const char *asg_id, int *out_coins)
 
 void yami_local_tick_pet_decay(int64_t now_epoch)
 {
-    if (now_epoch <= 0) {
+    if (now_epoch < YAMI_MIN_SYNCED_EPOCH) {
         return;
     }
     engine_lock();
@@ -2988,7 +3032,7 @@ int yami_local_check_due_routines(int64_t now_epoch, char *out_title, size_t cap
 {
     if (out_title && cap > 0) out_title[0] = '\0';
     if (out_id && id_cap > 0) out_id[0] = '\0';
-    if (now_epoch <= 0) {
+    if (now_epoch < YAMI_MIN_SYNCED_EPOCH) {
         return 0;
     }
 
@@ -3001,8 +3045,8 @@ int yami_local_check_due_routines(int64_t now_epoch, char *out_title, size_t cap
     struct tm tmv;
     epoch_to_local_tm(now_epoch, s_state->tz_offset_min, &tmv);
     char ymd[16], hhmm[8];
-    snprintf(ymd, sizeof(ymd), "%04d-%02d-%02d", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
-    snprintf(hhmm, sizeof(hhmm), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+    format_ymd(now_epoch, s_state->tz_offset_min, ymd, sizeof(ymd));
+    format_hhmm(now_epoch, s_state->tz_offset_min, hhmm, sizeof(hhmm));
     uint8_t day_bit = (uint8_t)(1U << (local_iso_weekday(&tmv) - 1));
 
     int fired = 0;
@@ -3046,8 +3090,9 @@ char *yami_local_build_llm_context_json(void)
         engine_unlock();
         return NULL;
     }
-    int64_t now_epoch = get_now_epoch();
-    if (now_epoch <= 0) now_epoch = YAMI_DEFAULT_EPOCH;
+    bool time_synced = false;
+    (void)get_effective_now_epoch(&time_synced, NULL);
+    int64_t pet_now = time_synced ? get_now_epoch() : 0;
 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddNumberToObject(root, "active_slot", s_state->active_slot);
@@ -3081,7 +3126,7 @@ char *yami_local_build_llm_context_json(void)
         cJSON_AddItemToArray(asgs, it);
     }
 
-    cJSON_AddItemToObject(root, "pet", pet_to_cjson(stu, now_epoch));
+    cJSON_AddItemToObject(root, "pet", pet_to_cjson(stu, pet_now));
 
     if (strcmp(stu->dictation.status, "idle") != 0 && stu->dictation.word_count > 0) {
         cJSON *d = cJSON_CreateObject();
@@ -3242,13 +3287,13 @@ char *yami_local_export_migration_v1(void)
         cJSON_AddItemToArray(routines, routine_to_cjson(&s_state->routines[i], s_state));
     }
 
-    char *out = print_cjson_psram(root);
+    char *out = print_cjson_psram_cap(root, 16384);
     cJSON_Delete(root);
     engine_unlock();
     return out;
 }
 
-static int find_slot_by_sid(const yami_local_state_t *st, char src_ids[YAMI_MAX_STUDENTS][64], const char *sid)
+static int find_slot_by_sid(const yami_local_state_t *st, char src_ids[YAMI_MAX_STUDENTS][65], const char *sid)
 {
     if (!sid || !sid[0]) return -1;
     for (int i = 0; i < st->student_count; i++) {
@@ -3275,6 +3320,7 @@ esp_err_t yami_local_import_migration_v1(const char *bundle_json)
         return ESP_ERR_INVALID_ARG;
     }
 
+    ensure_engine_mutex();
     engine_lock();
     if (!s_state) {
         s_state = (yami_local_state_t *)engine_alloc(sizeof(yami_local_state_t));
@@ -3285,8 +3331,9 @@ esp_err_t yami_local_import_migration_v1(const char *bundle_json)
         }
     }
 
-    int64_t now_epoch = get_now_epoch();
-    if (now_epoch <= 0) now_epoch = YAMI_DEFAULT_EPOCH;
+    bool time_synced = false;
+    int64_t care_epoch = 0;
+    int64_t now_epoch = get_effective_now_epoch(&time_synced, &care_epoch);
 
     yami_local_state_t *next = (yami_local_state_t *)engine_alloc(sizeof(yami_local_state_t));
     if (!next) {
@@ -3294,7 +3341,7 @@ esp_err_t yami_local_import_migration_v1(const char *bundle_json)
         cJSON_Delete(root);
         return ESP_ERR_NO_MEM;
     }
-    init_default_state_locked(next, now_epoch);
+    init_default_state_locked(next, care_epoch);
 
     const cJSON *fam = cJSON_GetObjectItemCaseSensitive(root, "family");
     if (cJSON_IsObject(fam)) {
@@ -3308,8 +3355,8 @@ esp_err_t yami_local_import_migration_v1(const char *bundle_json)
         if (cJSON_IsNumber(qe)) next->quiet_end_hour = qe->valueint;
     }
 
-    /* Map source student IDs to local slot 0..1 */
-    char src_ids[YAMI_MAX_STUDENTS][64];
+    /* Map source student IDs (up to 64 chars, e.g. 36-char UUIDs) to local slot 0..1 */
+    char src_ids[YAMI_MAX_STUDENTS][65];
     memset(src_ids, 0, sizeof(src_ids));
     int imported_stu = 0;
 
@@ -3324,8 +3371,11 @@ esp_err_t yami_local_import_migration_v1(const char *bundle_json)
             if (!sname || !sname[0]) continue;
             local_student_t *stu = &next->students[imported_stu];
             memset(stu, 0, sizeof(*stu));
-            copy_str_safe(stu->id, sizeof(stu->id), (sid && sid[0]) ? sid : "stu_0");
-            copy_str_safe(src_ids[imported_stu], sizeof(src_ids[0]), stu->id);
+            char fallback_id[16];
+            snprintf(fallback_id, sizeof(fallback_id), "stu_%d", imported_stu);
+            const char *raw_sid = (sid && sid[0]) ? sid : fallback_id;
+            copy_str_safe(stu->id, sizeof(stu->id), raw_sid);
+            copy_str_safe(src_ids[imported_stu], sizeof(src_ids[0]), raw_sid);
             copy_str_safe(stu->name, sizeof(stu->name), sname);
             const cJSON *gr = cJSON_GetObjectItemCaseSensitive(sobj, "grade");
             stu->grade = cJSON_IsNumber(gr) ? gr->valueint : 4;
@@ -3334,7 +3384,7 @@ esp_err_t yami_local_import_migration_v1(const char *bundle_json)
             stu->camera_consent = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sobj, "camera_consent"));
             stu->voiceprint_consent = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sobj, "voiceprint_consent"));
             copy_str_safe(stu->dictation.status, sizeof(stu->dictation.status), "idle");
-            init_default_pet(&stu->pet, now_epoch);
+            init_default_pet(&stu->pet, care_epoch);
             imported_stu++;
         }
     }
@@ -3376,7 +3426,7 @@ esp_err_t yami_local_import_migration_v1(const char *bundle_json)
             const cJSON *hap = cJSON_GetObjectItemCaseSensitive(pobj, "happiness");
             if (cJSON_IsNumber(hap)) p->happiness = hap->valueint;
             p->is_runaway = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(pobj, "is_runaway"));
-            p->last_care_at = parse_iso8601_utc(json_str(pobj, "last_care_at"), now_epoch);
+            p->last_care_at = parse_iso8601_utc(json_str(pobj, "last_care_at"), care_epoch);
             p->last_decay_at = p->last_care_at;
         }
     }
@@ -3469,7 +3519,7 @@ esp_err_t yami_local_import_migration_v1(const char *bundle_json)
     s_task_page = 0;
     esp_err_t serr = save_state_locked();
     ui_snapshot_t snap;
-    snapshot_ui_locked(&snap, now_epoch);
+    snapshot_ui_locked(&snap, time_synced ? now_epoch : 0);
     app_hello_handle_t ctrl = s_ctrl;
     engine_unlock();
 
@@ -3715,9 +3765,10 @@ char *yami_local_export_pet_json(int slot)
         engine_unlock();
         return NULL;
     }
-    int64_t now_epoch = get_now_epoch();
-    if (now_epoch <= 0) now_epoch = YAMI_DEFAULT_EPOCH;
-    cJSON *pobj = pet_to_cjson(stu, now_epoch);
+    bool time_synced = false;
+    (void)get_effective_now_epoch(&time_synced, NULL);
+    int64_t pet_now = time_synced ? get_now_epoch() : 0;
+    cJSON *pobj = pet_to_cjson(stu, pet_now);
     char *out = print_cjson_psram(pobj);
     cJSON_Delete(pobj);
     engine_unlock();
