@@ -2,22 +2,81 @@
 #include "yami_ws.h"
 #include "yami_nvs.h"
 
-#include "esp_tls.h"
-#include "esp_tls_crypto.h"
+#ifndef YAMI_HOST_TEST
+#include "esp_heap_caps.h"
 #include "esp_random.h"
 #include "esp_timer.h"
+#include "esp_tls.h"
+#include "esp_tls_crypto.h"
 #if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
 #include "esp_crt_bundle.h"
+#endif
 #endif
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+
+#ifdef YAMI_HOST_TEST
+#define ESP_OK 0
+#define ESP_TLS_ERR_SSL_WANT_READ -0x6900
+#define ESP_TLS_ERR_SSL_TIMEOUT   -0x6800
+#define CONFIG_MBEDTLS_CERTIFICATE_BUNDLE 1
+
+typedef struct {
+    int timeout_ms;
+    bool is_plain_tcp;
+    bool skip_common_name;
+    int (*crt_bundle_attach)(void *conf);
+} esp_tls_cfg_t;
+
+static int esp_crt_bundle_attach(void *conf) { (void)conf; return 0; }
+static struct esp_tls *esp_tls_init(void) { return NULL; }
+static int esp_tls_conn_new_sync(const char *host, int hostlen, int port, const esp_tls_cfg_t *cfg, struct esp_tls *tls)
+{
+    (void)host; (void)hostlen; (void)port; (void)cfg; (void)tls;
+    return -1;
+}
+static int esp_tls_get_conn_sockfd(struct esp_tls *tls, int *sockfd)
+{
+    (void)tls; if (sockfd) *sockfd = -1; return -1;
+}
+static ssize_t esp_tls_conn_write(struct esp_tls *tls, const void *data, size_t datalen)
+{
+    (void)tls; (void)data; (void)datalen; return -1;
+}
+static ssize_t esp_tls_conn_read(struct esp_tls *tls, void *data, size_t datalen)
+{
+    (void)tls; (void)data; (void)datalen; return -1;
+}
+static void esp_tls_conn_destroy(struct esp_tls *tls) { (void)tls; }
+static void esp_fill_random(void *buf, size_t len) { memset(buf, 0xA5, len); }
+static int64_t esp_timer_get_time(void) { return 0; }
+static int esp_crypto_base64_encode(unsigned char *dst, size_t dlen, size_t *olen, const unsigned char *src, size_t slen)
+{
+    (void)dst; (void)dlen; (void)olen; (void)src; (void)slen; return -1;
+}
+static int esp_crypto_sha1(const unsigned char *input, size_t ilen, unsigned char output[20])
+{
+    (void)input; (void)ilen; memset(output, 0, 20); return -1;
+}
+#endif
+
+static void *ws_alloc(size_t sz)
+{
+#ifdef YAMI_HOST_TEST
+    return malloc(sz);
+#else
+    void *p = heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p ? p : malloc(sz);
+#endif
+}
 
 static int set_sock_timeout(int sock, int optname, int timeout_ms)
 {
@@ -59,151 +118,47 @@ static int recv_exact(yami_ws_t *ws, uint8_t *buf, size_t len, bool allow_timeou
     return 1;
 }
 
-static int parse_endpoint(const char *url, char *host, size_t host_cap, int *port, bool *secure)
+static int read_upgrade(
+    yami_ws_t *ws,
+    char *response_buf,
+    size_t response_cap,
+    const char *expected_accept,
+    int timeout_ms
+)
 {
-    const char *scheme_end = strstr(url, "://");
-    if (!scheme_end) {
-        return -1;
-    }
-    size_t scheme_len = scheme_end - url;
-    if ((scheme_len == 5 && !strncasecmp(url, "https", 5)) ||
-        (scheme_len == 3 && !strncasecmp(url, "wss", 3))) {
-        *secure = true;
-        *port = 443;
-    } else if ((scheme_len == 4 && !strncasecmp(url, "http", 4)) ||
-               (scheme_len == 2 && !strncasecmp(url, "ws", 2))) {
-        *secure = false;
-        *port = 80;
-    } else {
-        return -1;
-    }
-
-    const char *start = scheme_end + 3;
-    const char *end = start + strcspn(start, "/?#");
-    const char *colon = memchr(start, ':', end - start);
-    size_t host_len = (colon ? colon : end) - start;
-    if (!host_len || host_len >= host_cap ||
-        strspn(start, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_") < host_len) {
-        return -1;
-    }
-    memcpy(host, start, host_len);
-    host[host_len] = '\0';
-    if (colon) {
-        *port = 0;
-        for (const char *p = colon + 1; p < end; p++) {
-            if (*p < '0' || *p > '9') {
-                return -1;
-            }
-            *port = *port * 10 + (*p - '0');
-            if (*port > 65535) {
-                return -1;
-            }
-        }
-        if (!*port) {
-            return -1;
-        }
-    }
-    return 0;
-}
-
-static bool header_has_token(const char *value, const char *expected)
-{
-    for (;;) {
-        value += strspn(value, " \t");
-        const char *separator = strchr(value, ',');
-        const char *end = separator ? separator : value + strlen(value);
-        while (end > value && (end[-1] == ' ' || end[-1] == '\t')) {
-            end--;
-        }
-        size_t size = end - value;
-        if (size == strlen(expected) && !strncasecmp(value, expected, size)) {
-            return true;
-        }
-        if (!separator) {
-            return false;
-        }
-        value = separator + 1;
-    }
-}
-
-static bool valid_upgrade(char *response, const char *expected_accept)
-{
-    if (strncmp(response, "HTTP/1.1 101", 12) || (response[12] != ' ' && response[12] != '\r')) {
-        return false;
-    }
-
-    bool upgrade = false, connection = false, accepted = false;
-    char *line = strstr(response, "\r\n");
-    if (!line) {
-        return false;
-    }
-    line += 2;
-    while (strncmp(line, "\r\n", 2) != 0) {
-        char *next = strstr(line, "\r\n");
-        if (!next) {
-            return false;
-        }
-        *next = '\0';
-        char *value = strchr(line, ':');
-        if (!value) {
-            return false;
-        }
-        *value++ = '\0';
-        value += strspn(value, " \t");
-        char *end = next;
-        while (end > value && (end[-1] == ' ' || end[-1] == '\t')) {
-            *--end = '\0';
-        }
-        if (!strcasecmp(line, "Upgrade")) {
-            upgrade |= header_has_token(value, "websocket");
-        } else if (!strcasecmp(line, "Connection")) {
-            connection |= header_has_token(value, "upgrade");
-        } else if (!strcasecmp(line, "Sec-WebSocket-Accept")) {
-            if (accepted || strcmp(value, expected_accept)) {
-                return false;
-            }
-            accepted = true;
-        } else if (!strcasecmp(line, "Sec-WebSocket-Extensions") || !strcasecmp(line, "Sec-WebSocket-Protocol")) {
-            return false;
-        }
-        line = next + 2;
-    }
-    return upgrade && connection && accepted;
-}
-
-static int read_upgrade(yami_ws_t *ws, const char *expected_accept, int timeout_ms)
-{
-    char response[1024];
     int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
-    for (size_t i = 0; i + 1 < sizeof(response); i++) {
+    for (size_t i = 0; i + 1 < response_cap; i++) {
         int64_t remaining_us = deadline - esp_timer_get_time();
-        if (remaining_us <= 0 || set_sock_timeout(ws->sock, SO_RCVTIMEO, (remaining_us + 999) / 1000) != 0 ||
-                esp_tls_conn_read(ws->tls, response + i, 1) != 1 || response[i] == '\0') {
+        if (remaining_us <= 0 ||
+            set_sock_timeout(ws->sock, SO_RCVTIMEO, (int)((remaining_us + 999) / 1000)) != 0 ||
+            esp_tls_conn_read(ws->tls, response_buf + i, 1) != 1 ||
+            response_buf[i] == '\0') {
             return -1;
         }
-        if (i >= 3 && memcmp(response + i - 3, "\r\n\r\n", 4) == 0) {
-            response[i + 1] = '\0';
-            return valid_upgrade(response, expected_accept) ? 0 : -1;
+        if (i >= 3 && memcmp(response_buf + i - 3, "\r\n\r\n", 4) == 0) {
+            response_buf[i + 1] = '\0';
+            return yami_ws_valid_upgrade(response_buf, expected_accept) ? 0 : -1;
         }
     }
     return -1;
 }
 
-int yami_ws_connect(yami_ws_t *ws, const char *base_url, const char *path, int timeout_ms)
+static int ws_connect_internal(
+    yami_ws_t *ws,
+    const char *host,
+    int port,
+    bool secure,
+    const char *path_query,
+    const char *extra_headers,
+    int timeout_ms
+)
 {
-    if (!ws || !base_url || !path || path[0] != '/' || strpbrk(path, " \t\r\n")) {
+    if (!ws || !host || !host[0] || port <= 0 || port > 65535 || !path_query || path_query[0] != '/') {
         return -1;
     }
     ws->sock = -1;
     ws->connected = false;
     ws->tls = NULL;
-
-    char host[96];
-    int port;
-    bool secure;
-    if (parse_endpoint(base_url, host, sizeof(host), &port, &secure) != 0) {
-        return -1;
-    }
 
     const int io_timeout = timeout_ms > 0 ? timeout_ms : 4000;
     esp_tls_cfg_t cfg = {
@@ -219,6 +174,89 @@ int yami_ws_connect(yami_ws_t *ws, const char *base_url, const char *path, int t
 #endif
     }
 
+    unsigned char nonce[16];
+    unsigned char key[25] = {0};
+    unsigned char digest[20];
+    unsigned char expected_accept[29] = {0};
+    char accept_input[80];
+    size_t encoded_len = 0;
+    esp_fill_random(nonce, sizeof(nonce));
+    if (esp_crypto_base64_encode(key, sizeof(key), &encoded_len, nonce, sizeof(nonce)) != 0) {
+        return -1;
+    }
+    int input_len = snprintf(
+        accept_input,
+        sizeof(accept_input),
+        "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+        (const char *)key
+    );
+    if (input_len < 0 || (size_t)input_len >= sizeof(accept_input) ||
+        esp_crypto_sha1((const unsigned char *)accept_input, (size_t)input_len, digest) != 0 ||
+        esp_crypto_base64_encode(expected_accept, sizeof(expected_accept), &encoded_len, digest, sizeof(digest)) != 0) {
+        return -1;
+    }
+
+    char *handshake_buf = (char *)ws_alloc(YAMI_WS_HANDSHAKE_BUF_SIZE);
+    if (!handshake_buf) {
+        return -1;
+    }
+
+    int req_len = yami_ws_build_upgrade_req(
+        handshake_buf,
+        YAMI_WS_HANDSHAKE_BUF_SIZE,
+        host,
+        port,
+        path_query,
+        (const char *)key,
+        extra_headers
+    );
+    if (req_len <= 0) {
+        free(handshake_buf);
+        return -1;
+    }
+
+    ws->tls = esp_tls_init();
+    if (!ws->tls) {
+        free(handshake_buf);
+        return -1;
+    }
+    if (esp_tls_conn_new_sync(host, (int)strlen(host), port, &cfg, ws->tls) != 1 ||
+        esp_tls_get_conn_sockfd(ws->tls, &ws->sock) != ESP_OK || ws->sock < 0) {
+        free(handshake_buf);
+        yami_ws_close(ws);
+        return -1;
+    }
+
+    int nodelay = 1;
+    (void)setsockopt(ws->sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    if (send_all(ws, (const uint8_t *)handshake_buf, (size_t)req_len) != 0 ||
+        read_upgrade(ws, handshake_buf, YAMI_WS_HANDSHAKE_BUF_SIZE, (const char *)expected_accept, io_timeout) != 0) {
+        free(handshake_buf);
+        yami_ws_close(ws);
+        return -1;
+    }
+
+    free(handshake_buf);
+    ws->connected = true;
+    return 0;
+}
+
+int yami_ws_connect(yami_ws_t *ws, const char *base_url, const char *path, int timeout_ms)
+{
+    if (!ws || !base_url || !path || path[0] != '/' || strpbrk(path, " \t\r\n")) {
+        return -1;
+    }
+    ws->sock = -1;
+    ws->connected = false;
+    ws->tls = NULL;
+
+    char host[128];
+    int port = 0;
+    bool secure = false;
+    if (yami_ws_parse_endpoint(base_url, host, sizeof(host), &port, &secure) != 0) {
+        return -1;
+    }
+
     char uid[32] = {0};
     char token[96] = {0};
     yami_nvs_get_hardware_uid(uid, sizeof(uid));
@@ -226,61 +264,52 @@ int yami_ws_connect(yami_ws_t *ws, const char *base_url, const char *path, int t
         return -1;
     }
 
-    unsigned char nonce[16], key[25] = {0}, digest[20], expected_accept[29] = {0};
-    unsigned char accept_input[61];
-    size_t encoded_len;
-    esp_fill_random(nonce, sizeof(nonce));
-    if (esp_crypto_base64_encode(key, sizeof(key), &encoded_len, nonce, sizeof(nonce)) != 0) {
-        return -1;
-    }
-    int input_len = snprintf((char *)accept_input, sizeof(accept_input), "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
-    if (input_len < 0 || (size_t)input_len >= sizeof(accept_input) ||
-        esp_crypto_sha1(accept_input, input_len, digest) != 0 ||
-        esp_crypto_base64_encode(expected_accept, sizeof(expected_accept), &encoded_len, digest, sizeof(digest)) != 0) {
-        return -1;
-    }
-    char req[512];
-    int req_len = snprintf(
-        req,
-        sizeof(req),
-        "GET %s HTTP/1.1\r\n"
-        "Host: %s:%d\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        "Sec-WebSocket-Key: %s\r\n"
-        "Sec-WebSocket-Version: 13\r\n"
-        "X-Hardware-Uid: %s\r\nX-Device-Token: %s\r\n\r\n",
-        path,
-        host,
-        port,
-        key,
+    char extra[256];
+    int elen = snprintf(
+        extra,
+        sizeof(extra),
+        "X-Hardware-Uid: %s\r\nX-Device-Token: %s\r\n",
         uid,
         token
     );
-    if (req_len <= 0 || (size_t)req_len >= sizeof(req)) {
+    if (elen <= 0 || (size_t)elen >= sizeof(extra)) {
         return -1;
     }
 
-    ws->tls = esp_tls_init();
-    if (!ws->tls) {
+    return ws_connect_internal(ws, host, port, secure, path, extra, timeout_ms);
+}
+
+int yami_ws_connect_url(yami_ws_t *ws, const char *full_url, const char *extra_headers, int timeout_ms)
+{
+    if (!ws || !full_url) {
         return -1;
     }
-    if (esp_tls_conn_new_sync(host, strlen(host), port, &cfg, ws->tls) != 1 ||
-        esp_tls_get_conn_sockfd(ws->tls, &ws->sock) != ESP_OK || ws->sock < 0) {
-        yami_ws_close(ws);
+    ws->sock = -1;
+    ws->connected = false;
+    ws->tls = NULL;
+
+    char host[128];
+    int port = 0;
+    bool secure = false;
+    char *path_query = (char *)ws_alloc(YAMI_WS_HANDSHAKE_BUF_SIZE);
+    if (!path_query) {
         return -1;
     }
 
-    int nodelay = 1;
-    (void)setsockopt(ws->sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-    if (send_all(ws, (const uint8_t *)req, (size_t)req_len) != 0 ||
-        read_upgrade(ws, (const char *)expected_accept, io_timeout) != 0) {
-        yami_ws_close(ws);
-        return -1;
+    int rc = -1;
+    if (yami_ws_parse_full_url(
+            full_url,
+            host,
+            sizeof(host),
+            &port,
+            &secure,
+            path_query,
+            YAMI_WS_HANDSHAKE_BUF_SIZE) == 0) {
+        rc = ws_connect_internal(ws, host, port, secure, path_query, extra_headers, timeout_ms);
     }
 
-    ws->connected = true;
-    return 0;
+    free(path_query);
+    return rc;
 }
 
 static int ws_send_frame(yami_ws_t *ws, uint8_t opcode, const uint8_t *payload, size_t len)
@@ -351,6 +380,16 @@ int yami_ws_send_binary(yami_ws_t *ws, const uint8_t *data, size_t len)
     return ws_send_frame(ws, YAMI_WS_OP_BINARY, data, len);
 }
 
+static int ws_io_read_exact(void *ctx, uint8_t *buf, size_t len, bool allow_timeout_on_first)
+{
+    return recv_exact((yami_ws_t *)ctx, buf, len, allow_timeout_on_first);
+}
+
+static int ws_io_send_frame(void *ctx, uint8_t opcode, const uint8_t *payload, size_t len)
+{
+    return ws_send_frame((yami_ws_t *)ctx, opcode, payload, len);
+}
+
 int yami_ws_recv_frame(
     yami_ws_t *ws,
     uint8_t *out_opcode,
@@ -365,82 +404,16 @@ int yami_ws_recv_frame(
     }
     (void)set_sock_timeout(ws->sock, SO_RCVTIMEO, timeout_ms > 0 ? timeout_ms : 200);
 
-    for (;;) {
-        uint8_t h2[2];
-        int r = recv_exact(ws, h2, 2, true);
-        if (r == 0) {
-            return 0; /* timeout */
-        }
-        if (r < 0) {
-            ws->connected = false;
-            return -1;
-        }
-
-        const uint8_t opcode = h2[0] & 0x0F;
-        const bool masked = (h2[1] & 0x80) != 0;
-        uint64_t plen = h2[1] & 0x7F;
-
-        if (plen == 126) {
-            uint8_t ext[2];
-            if (recv_exact(ws, ext, 2, false) <= 0) {
-                ws->connected = false;
-                return -1;
-            }
-            plen = ((uint64_t)ext[0] << 8) | (uint64_t)ext[1];
-        } else if (plen == 127) {
-            uint8_t ext[8];
-            if (recv_exact(ws, ext, 8, false) <= 0) {
-                ws->connected = false;
-                return -1;
-            }
-            plen = 0;
-            for (int i = 0; i < 8; i++) {
-                plen = (plen << 8) | (uint64_t)ext[i];
-            }
-        }
-
-        uint8_t mask[4] = {0};
-        if (masked && recv_exact(ws, mask, 4, false) <= 0) {
-            ws->connected = false;
-            return -1;
-        }
-
-        const size_t keep = (plen <= (uint64_t)buf_cap) ? (size_t)plen : buf_cap;
-        if (keep > 0 && recv_exact(ws, buf, keep, false) <= 0) {
-            ws->connected = false;
-            return -1;
-        }
-        if (masked) {
-            for (size_t i = 0; i < keep; i++) {
-                buf[i] ^= mask[i & 3];
-            }
-        }
-
-        /* Drain any excess bytes beyond buf_cap so frame alignment stays intact */
-        uint64_t remain = plen - (uint64_t)keep;
-        uint8_t discard[256];
-        while (remain > 0) {
-            size_t step = (remain > sizeof(discard)) ? sizeof(discard) : (size_t)remain;
-            if (recv_exact(ws, discard, step, false) <= 0) {
-                ws->connected = false;
-                return -1;
-            }
-            remain -= step;
-        }
-
-        if (opcode == YAMI_WS_OP_PING) {
-            (void)ws_send_frame(ws, YAMI_WS_OP_PONG, buf, keep);
-            continue;
-        }
-        if (opcode == YAMI_WS_OP_CLOSE) {
-            ws->connected = false;
-            return -1;
-        }
-
-        *out_opcode = opcode;
-        *out_len = keep;
-        return 1;
+    const yami_ws_io_t io = {
+        .read_exact = ws_io_read_exact,
+        .send_frame = ws_io_send_frame,
+        .ctx = ws,
+    };
+    int rc = yami_ws_codec_recv_frame(&io, out_opcode, buf, buf_cap, out_len);
+    if (rc < 0) {
+        ws->connected = false;
     }
+    return rc;
 }
 
 void yami_ws_close(yami_ws_t *ws)

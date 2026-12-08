@@ -5,15 +5,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "yami_ws_codec.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-#define YAMI_WS_OP_TEXT   0x1
-#define YAMI_WS_OP_BINARY 0x2
-#define YAMI_WS_OP_CLOSE  0x8
-#define YAMI_WS_OP_PING   0x9
-#define YAMI_WS_OP_PONG   0xA
 
 typedef struct {
     int sock;
@@ -28,15 +24,22 @@ typedef struct {
  */
 int yami_ws_connect(yami_ws_t *ws, const char *base_url, const char *path, int timeout_ms);
 
+/**
+ * Connect to a full http(s):// or ws(s):// WebSocket URL (preserving path and
+ * long query strings) with optional extra HTTP headers (may be NULL).
+ */
+int yami_ws_connect_url(yami_ws_t *ws, const char *full_url, const char *extra_headers, int timeout_ms);
+
 int yami_ws_send_text(yami_ws_t *ws, const char *text);
 int yami_ws_send_binary(yami_ws_t *ws, const uint8_t *data, size_t len);
 
 /**
- * Receive one WebSocket frame (text or binary).
+ * Receive one complete WebSocket message (reassembling fragmented frames and
+ * replying to interleaved PING control frames automatically).
  * Returns:
- *   1  : received a frame (out_opcode & out_len populated)
+ *   1  : received a message (out_opcode & out_len populated)
  *   0  : timeout (no data yet, connection still open)
- *  -1  : closed or socket error
+ *  -1  : closed or socket/protocol error
  */
 int yami_ws_recv_frame(
     yami_ws_t *ws,
