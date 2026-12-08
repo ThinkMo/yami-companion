@@ -526,6 +526,36 @@ static void test_asr_and_tts_clients(void)
     assert(ws_cancel_sink.chunk_count == 1);
     assert(ws_cancel_sink.total_len == 2048);
 
+    /* 6. WS URL cap (>~175 CJK chars) seamlessly falls back to HTTP TextToVoice */
+    char long_cjk[1024];
+    size_t long_off = 0U;
+    for (int i = 0; i < 125; i++) {
+        memcpy(long_cjk + long_off, "你好", 6U);
+        long_off += 6U;
+    }
+    long_cjk[long_off] = '\0';
+
+    mock_ws_t ws_long = {.connect_rc = 0, .frame_count = 0};
+    yami_tc_host_set_ws_mock(mock_ws_connect, mock_ws_recv, mock_ws_close, &ws_long);
+    http.next_status = 200;
+    http.next_resp = tts_resp;
+    http.calls = 0;
+    pcm_sink_t long_sink = {0};
+    status = 0;
+    assert(yami_tc_tts_play(&cfg, long_cjk, sink_write_pcm, sink_is_cancelled, &long_sink, &status) == ESP_OK);
+    assert(ws_long.connect_calls == 0);
+    assert(http.calls == 1);
+    assert(strcmp(http.last_action, "TextToVoice") == 0);
+    assert(status == 200);
+    assert(long_sink.chunk_count == 3);
+    assert(long_sink.chunk_lens[0] == 2048);
+    assert(long_sink.chunk_lens[1] == 2048);
+    assert(long_sink.chunk_lens[2] == 1024);
+    assert(long_sink.total_len == sizeof(raw_tts));
+    int16_t long_first = 0;
+    memcpy(&long_first, long_sink.pcm, sizeof(long_first));
+    assert(long_first < -1500);
+
     free(http.last_body);
     yami_tc_host_set_http_mock(NULL, NULL);
     yami_tc_host_set_ws_mock(NULL, NULL, NULL, NULL);

@@ -814,11 +814,13 @@ esp_err_t yami_tc_tts_play(
 
     esp_err_t err;
     if (app_id_clean[0] != '\0') {
-        free(spoken);
         err = tts_play_ws(cfg, app_id_clean, text, write_pcm_cb, is_cancelled_cb, ctx, out_http_status);
+        if (err == ESP_ERR_INVALID_SIZE) {
+            err = tts_play_http(cfg, spoken, write_pcm_cb, is_cancelled_cb, ctx, out_http_status);
+        }
     } else {
         err = tts_play_http(cfg, spoken, write_pcm_cb, is_cancelled_cb, ctx, out_http_status);
-        free(spoken);
     }
+    free(spoken);
     return err;
 }

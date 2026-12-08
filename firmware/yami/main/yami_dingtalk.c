@@ -1667,6 +1667,13 @@ static void dt_process_work_item(yami_dt_run_ctx_t *ctx, yami_dt_work_item_t *it
                 }
             }
         }
+    } else if (wants_desk && !cfg_ref->desk_chk_ok && !handled_slash && !dt_ctx_should_stop(ctx)) {
+        static const char k_desk_perm_notice[] =
+            "\n\n> 当前未开启书桌抓拍权限，本次仅发送文字反馈。";
+        size_t cur = strlen(reply_md);
+        if (cur + sizeof(k_desk_perm_notice) <= 4096U) {
+            memcpy(reply_md + cur, k_desk_perm_notice, sizeof(k_desk_perm_notice));
+        }
     }
 
     if (item->append_id_hint && item->effective_sender[0]) {

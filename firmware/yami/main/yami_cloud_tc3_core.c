@@ -31,6 +31,16 @@ static void *tc_core_alloc(size_t sz)
 #endif
 }
 
+static void *tc_core_realloc(void *ptr, size_t sz)
+{
+#ifdef YAMI_HOST_TEST
+    return realloc(ptr, sz);
+#else
+    void *p = heap_caps_realloc(ptr, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p ? p : realloc(ptr, sz);
+#endif
+}
+
 /* ---------------- SHA-256 & HMAC-SHA256 ---------------- */
 
 #ifdef YAMI_HOST_TEST
@@ -165,15 +175,131 @@ static void tc_sha256_final(tc_sha256_ctx_t *ctx, uint8_t hash[32])
     }
 }
 
+typedef struct {
+    tc_sha256_ctx_t inner;
+} tc_hash_ctx_t;
+
+static esp_err_t tc_hash_init(tc_hash_ctx_t *ctx)
+{
+    if (!ctx) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    tc_sha256_init(&ctx->inner);
+    return ESP_OK;
+}
+
+static esp_err_t tc_hash_update(tc_hash_ctx_t *ctx, const uint8_t *data, size_t len)
+{
+    if (!ctx) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (data && len > 0U) {
+        tc_sha256_update(&ctx->inner, data, len);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t tc_hash_final(tc_hash_ctx_t *ctx, uint8_t out[32])
+{
+    if (!ctx || !out) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    tc_sha256_final(&ctx->inner, out);
+    return ESP_OK;
+}
+
+static void tc_hash_free(tc_hash_ctx_t *ctx)
+{
+    (void)ctx;
+}
+
+#else /* !YAMI_HOST_TEST (ESP-IDF software SHA-256 via mbedtls_md pure digest API) */
+
+static void tc_ensure_crypto_init(void)
+{
+#if defined(MBEDTLS_MAJOR_VERSION) && (MBEDTLS_MAJOR_VERSION >= 4)
+    (void)psa_crypto_init();
+#endif
+}
+
+typedef struct {
+    mbedtls_md_context_t md;
+    bool initialized;
+} tc_hash_ctx_t;
+
+static esp_err_t tc_hash_init(tc_hash_ctx_t *ctx)
+{
+    if (!ctx) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    tc_ensure_crypto_init();
+    mbedtls_md_init(&ctx->md);
+    ctx->initialized = true;
+    const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (!info) {
+        mbedtls_md_free(&ctx->md);
+        ctx->initialized = false;
+        return ESP_FAIL;
+    }
+    if (mbedtls_md_setup(&ctx->md, info, 0) != 0) {
+        mbedtls_md_free(&ctx->md);
+        ctx->initialized = false;
+        return ESP_FAIL;
+    }
+    if (mbedtls_md_starts(&ctx->md) != 0) {
+        mbedtls_md_free(&ctx->md);
+        ctx->initialized = false;
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t tc_hash_update(tc_hash_ctx_t *ctx, const uint8_t *data, size_t len)
+{
+    if (!ctx || !ctx->initialized) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (data && len > 0U) {
+        if (mbedtls_md_update(&ctx->md, data, len) != 0) {
+            return ESP_FAIL;
+        }
+    }
+    return ESP_OK;
+}
+
+static esp_err_t tc_hash_final(tc_hash_ctx_t *ctx, uint8_t out[32])
+{
+    if (!ctx || !ctx->initialized || !out) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return mbedtls_md_finish(&ctx->md, out) == 0 ? ESP_OK : ESP_FAIL;
+}
+
+static void tc_hash_free(tc_hash_ctx_t *ctx)
+{
+    if (ctx && ctx->initialized) {
+        mbedtls_md_free(&ctx->md);
+        ctx->initialized = false;
+    }
+}
+
+#endif /* YAMI_HOST_TEST */
+
 static esp_err_t tc_sha256(const uint8_t *in, size_t len, uint8_t out[32])
 {
-    tc_sha256_ctx_t ctx;
-    tc_sha256_init(&ctx);
-    if (in && len > 0) {
-        tc_sha256_update(&ctx, in, len);
+    tc_hash_ctx_t ctx;
+    esp_err_t err = tc_hash_init(&ctx);
+    if (err != ESP_OK) {
+        return err;
     }
-    tc_sha256_final(&ctx, out);
-    return ESP_OK;
+    if (in && len > 0U) {
+        err = tc_hash_update(&ctx, in, len);
+    }
+    if (err == ESP_OK) {
+        err = tc_hash_final(&ctx, out);
+    }
+    tc_hash_free(&ctx);
+    return err;
 }
 
 static esp_err_t tc_hmac_sha256(
@@ -186,9 +312,12 @@ static esp_err_t tc_hmac_sha256(
 {
     uint8_t k_pad[64];
     memset(k_pad, 0, sizeof(k_pad));
-    if (key_len > 64U) {
-        tc_sha256(key, key_len, k_pad);
-    } else if (key && key_len > 0) {
+    if (key && key_len > 64U) {
+        esp_err_t kerr = tc_sha256(key, key_len, k_pad);
+        if (kerr != ESP_OK) {
+            return kerr;
+        }
+    } else if (key && key_len > 0U) {
         memcpy(k_pad, key, key_len);
     }
 
@@ -200,68 +329,37 @@ static esp_err_t tc_hmac_sha256(
     }
 
     uint8_t inner_hash[32];
-    tc_sha256_ctx_t ctx;
-    tc_sha256_init(&ctx);
-    tc_sha256_update(&ctx, ipad, sizeof(ipad));
-    if (msg && msg_len > 0) {
-        tc_sha256_update(&ctx, msg, msg_len);
+    tc_hash_ctx_t ctx;
+    esp_err_t err = tc_hash_init(&ctx);
+    if (err != ESP_OK) {
+        return err;
     }
-    tc_sha256_final(&ctx, inner_hash);
-
-    tc_sha256_init(&ctx);
-    tc_sha256_update(&ctx, opad, sizeof(opad));
-    tc_sha256_update(&ctx, inner_hash, sizeof(inner_hash));
-    tc_sha256_final(&ctx, out);
-    return ESP_OK;
-}
-
-#else /* !YAMI_HOST_TEST (ESP-IDF software SHA-256 via mbedtls_md) */
-
-static void tc_ensure_crypto_init(void)
-{
-#if defined(MBEDTLS_MAJOR_VERSION) && (MBEDTLS_MAJOR_VERSION >= 4)
-    (void)psa_crypto_init();
-#endif
-}
-
-static esp_err_t tc_sha256(const uint8_t *in, size_t len, uint8_t out[32])
-{
-    tc_ensure_crypto_init();
-    const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (!info) {
-        return ESP_FAIL;
+    err = tc_hash_update(&ctx, ipad, sizeof(ipad));
+    if (err == ESP_OK && msg && msg_len > 0U) {
+        err = tc_hash_update(&ctx, msg, msg_len);
     }
-    const unsigned char empty = 0;
-    int rc = mbedtls_md(info, (in && len > 0) ? in : &empty, len, out);
-    return rc == 0 ? ESP_OK : ESP_FAIL;
-}
-
-static esp_err_t tc_hmac_sha256(
-    const uint8_t *key,
-    size_t key_len,
-    const uint8_t *msg,
-    size_t msg_len,
-    uint8_t out[32]
-)
-{
-    tc_ensure_crypto_init();
-    const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (!info) {
-        return ESP_FAIL;
+    if (err == ESP_OK) {
+        err = tc_hash_final(&ctx, inner_hash);
     }
-    const unsigned char empty = 0;
-    int rc = mbedtls_md_hmac(
-        info,
-        (key && key_len > 0) ? key : &empty,
-        key_len,
-        (msg && msg_len > 0) ? msg : &empty,
-        msg_len,
-        out
-    );
-    return rc == 0 ? ESP_OK : ESP_FAIL;
-}
+    tc_hash_free(&ctx);
+    if (err != ESP_OK) {
+        return err;
+    }
 
-#endif /* YAMI_HOST_TEST */
+    err = tc_hash_init(&ctx);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = tc_hash_update(&ctx, opad, sizeof(opad));
+    if (err == ESP_OK) {
+        err = tc_hash_update(&ctx, inner_hash, sizeof(inner_hash));
+    }
+    if (err == ESP_OK) {
+        err = tc_hash_final(&ctx, out);
+    }
+    tc_hash_free(&ctx);
+    return err;
+}
 
 static void bytes_to_hex_lower(const uint8_t *in, size_t len, char *out)
 {
@@ -722,7 +820,7 @@ static bool buf_append_str(char **dst, size_t *len, size_t *cap, const char *s, 
         while (new_cap < *len + slen + 1U) {
             new_cap *= 2U;
         }
-        char *nb = (char *)realloc(*dst, new_cap);
+        char *nb = (char *)tc_core_realloc(*dst, new_cap);
         if (!nb) {
             return false;
         }
