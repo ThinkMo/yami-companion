@@ -52,14 +52,34 @@ typedef struct {
     bool append_id_hint;
 } yami_dt_work_item_t;
 
+typedef struct yami_dt_run_ctx {
+    yami_config_t cfg;
+    bool stop_requested;       /* monotonic: initialized false, NEVER reset to false */
+    bool connected;
+    bool id_hint_sent;
+    bool rx_exited;
+    bool worker_exited;
+    int refcount;
+    uint32_t gen_id;
+#ifdef YAMI_HOST_TEST
+    pthread_mutex_t q_mutex;
+    pthread_cond_t q_cond;
+    yami_dt_work_item_t *q_items[DT_WORK_QUEUE_LEN];
+    size_t q_head;
+    size_t q_count;
+#else
+    QueueHandle_t work_queue;
+#endif
+} yami_dt_run_ctx_t;
+
 /* ---------------- Module State ---------------- */
 
 static yami_config_t s_cfg;
 static bool s_has_cfg = false;
-static bool s_running = false;
-static bool s_stop_requested = false;
-static bool s_connected = false;
-static bool s_id_hint_sent = false;
+static yami_dt_run_ctx_t *s_active_run = NULL;
+static uint32_t s_next_gen_id = 1U;
+static int s_live_ctx_count = 0;
+static bool s_ws_active = false;
 
 static char s_token[256] = {0};
 static char s_token_cid[64] = {0};
@@ -72,14 +92,7 @@ static yami_dt_dedup_t s_dedup;
 
 #ifdef YAMI_HOST_TEST
 static pthread_mutex_t s_dt_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t s_q_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t s_q_cond = PTHREAD_COND_INITIALIZER;
-static yami_dt_work_item_t *s_host_q[DT_WORK_QUEUE_LEN];
-static size_t s_host_q_head = 0U;
-static size_t s_host_q_count = 0U;
-static pthread_t s_rx_thread;
-static pthread_t s_worker_thread;
-static bool s_threads_started = false;
+static pthread_cond_t s_lifecycle_cond = PTHREAD_COND_INITIALIZER;
 
 static yami_dt_host_http_fn s_host_http_fn = NULL;
 static void *s_host_http_ctx = NULL;
@@ -98,9 +111,6 @@ static int64_t s_host_now_ms_override = -1;
 #else
 static SemaphoreHandle_t s_dt_mutex = NULL;
 static portMUX_TYPE s_init_spin = portMUX_INITIALIZER_UNLOCKED;
-static QueueHandle_t s_work_queue = NULL;
-static TaskHandle_t s_rx_task = NULL;
-static TaskHandle_t s_worker_task = NULL;
 #endif
 
 /* ---------------- Allocation, Time & Locking Helpers ---------------- */
@@ -1376,38 +1386,41 @@ static esp_err_t dt_gateway_open_url(const yami_config_t *cfg, char *out_ws_url,
     return ESP_OK;
 }
 
-/* ---------------- Work Queue Helpers ---------------- */
+/* ---------------- Work Queue & Per-Generation Lifecycle Helpers ---------------- */
 
-static bool dt_queue_push(yami_dt_work_item_t *item)
+static bool dt_queue_push_ctx(yami_dt_run_ctx_t *ctx, yami_dt_work_item_t *item)
 {
-    if (!item) {
+    if (!ctx || !item) {
         return false;
     }
 #ifdef YAMI_HOST_TEST
-    pthread_mutex_lock(&s_q_mutex);
-    if (s_host_q_count >= DT_WORK_QUEUE_LEN) {
-        pthread_mutex_unlock(&s_q_mutex);
+    pthread_mutex_lock(&ctx->q_mutex);
+    if (ctx->q_count >= DT_WORK_QUEUE_LEN) {
+        pthread_mutex_unlock(&ctx->q_mutex);
         return false;
     }
-    size_t idx = (s_host_q_head + s_host_q_count) % DT_WORK_QUEUE_LEN;
-    s_host_q[idx] = item;
-    s_host_q_count++;
-    pthread_cond_signal(&s_q_cond);
-    pthread_mutex_unlock(&s_q_mutex);
+    size_t idx = (ctx->q_head + ctx->q_count) % DT_WORK_QUEUE_LEN;
+    ctx->q_items[idx] = item;
+    ctx->q_count++;
+    pthread_cond_signal(&ctx->q_cond);
+    pthread_mutex_unlock(&ctx->q_mutex);
     return true;
 #else
-    if (!s_work_queue) {
+    if (!ctx->work_queue) {
         return false;
     }
-    return (xQueueSend(s_work_queue, &item, 0) == pdTRUE);
+    return (xQueueSend(ctx->work_queue, &item, 0) == pdTRUE);
 #endif
 }
 
-static yami_dt_work_item_t *dt_queue_pop(int timeout_ms)
+static yami_dt_work_item_t *dt_queue_pop_ctx(yami_dt_run_ctx_t *ctx, int timeout_ms)
 {
+    if (!ctx) {
+        return NULL;
+    }
 #ifdef YAMI_HOST_TEST
-    pthread_mutex_lock(&s_q_mutex);
-    if (s_host_q_count == 0U && timeout_ms > 0) {
+    pthread_mutex_lock(&ctx->q_mutex);
+    if (ctx->q_count == 0U && timeout_ms > 0) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_sec += timeout_ms / 1000;
@@ -1416,33 +1429,48 @@ static yami_dt_work_item_t *dt_queue_pop(int timeout_ms)
             ts.tv_sec += 1;
             ts.tv_nsec -= 1000000000L;
         }
-        pthread_cond_timedwait(&s_q_cond, &s_q_mutex, &ts);
+        pthread_cond_timedwait(&ctx->q_cond, &ctx->q_mutex, &ts);
     }
     yami_dt_work_item_t *out = NULL;
-    if (s_host_q_count > 0U) {
-        out = s_host_q[s_host_q_head];
-        s_host_q[s_host_q_head] = NULL;
-        s_host_q_head = (s_host_q_head + 1U) % DT_WORK_QUEUE_LEN;
-        s_host_q_count--;
+    if (ctx->q_count > 0U) {
+        out = ctx->q_items[ctx->q_head];
+        ctx->q_items[ctx->q_head] = NULL;
+        ctx->q_head = (ctx->q_head + 1U) % DT_WORK_QUEUE_LEN;
+        ctx->q_count--;
     }
-    pthread_mutex_unlock(&s_q_mutex);
+    pthread_mutex_unlock(&ctx->q_mutex);
     return out;
 #else
-    if (!s_work_queue) {
+    if (!ctx->work_queue) {
         return NULL;
     }
     yami_dt_work_item_t *out = NULL;
-    if (xQueueReceive(s_work_queue, &out, pdMS_TO_TICKS((uint32_t)timeout_ms)) == pdTRUE) {
+    if (xQueueReceive(ctx->work_queue, &out, pdMS_TO_TICKS((uint32_t)timeout_ms)) == pdTRUE) {
         return out;
     }
     return NULL;
 #endif
 }
 
-static void dt_queue_drain(void)
+static void dt_queue_wake_ctx(yami_dt_run_ctx_t *ctx)
 {
+    if (!ctx) {
+        return;
+    }
+#ifdef YAMI_HOST_TEST
+    pthread_mutex_lock(&ctx->q_mutex);
+    pthread_cond_broadcast(&ctx->q_cond);
+    pthread_mutex_unlock(&ctx->q_mutex);
+#endif
+}
+
+static void dt_queue_drain_ctx(yami_dt_run_ctx_t *ctx)
+{
+    if (!ctx) {
+        return;
+    }
     for (;;) {
-        yami_dt_work_item_t *it = dt_queue_pop(0);
+        yami_dt_work_item_t *it = dt_queue_pop_ctx(ctx, 0);
         if (!it) {
             break;
         }
@@ -1450,21 +1478,81 @@ static void dt_queue_drain(void)
     }
 }
 
+static bool dt_ctx_should_stop(yami_dt_run_ctx_t *ctx)
+{
+    if (!ctx) {
+        return true;
+    }
+    dt_lock();
+    bool stop = ctx->stop_requested;
+    dt_unlock();
+    return stop;
+}
+
+static void dt_ctx_destroy(yami_dt_run_ctx_t *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    dt_queue_drain_ctx(ctx);
+#ifdef YAMI_HOST_TEST
+    pthread_cond_destroy(&ctx->q_cond);
+    pthread_mutex_destroy(&ctx->q_mutex);
+#else
+    if (ctx->work_queue) {
+        vQueueDelete(ctx->work_queue);
+        ctx->work_queue = NULL;
+    }
+#endif
+    free(ctx);
+
+    dt_lock();
+    if (s_live_ctx_count > 0) {
+        s_live_ctx_count--;
+    }
+#ifdef YAMI_HOST_TEST
+    pthread_cond_broadcast(&s_lifecycle_cond);
+#endif
+    dt_unlock();
+}
+
+static void dt_ctx_release(yami_dt_run_ctx_t *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    bool destroy = false;
+    dt_lock();
+    if (ctx->refcount > 0) {
+        ctx->refcount--;
+    }
+    if (ctx->refcount == 0) {
+        destroy = true;
+    }
+#ifdef YAMI_HOST_TEST
+    pthread_cond_broadcast(&s_lifecycle_cond);
+#endif
+    dt_unlock();
+    if (destroy) {
+        dt_ctx_destroy(ctx);
+    }
+}
+
 /* ---------------- Worker Processing & Tasks ---------------- */
 
-static void dt_process_work_item(yami_dt_work_item_t *item)
+static void dt_process_work_item(yami_dt_run_ctx_t *ctx, yami_dt_work_item_t *item)
 {
-    if (!item) {
+    if (!ctx || !item) {
+        free(item);
         return;
     }
 
-    yami_config_t *cfg_copy = (yami_config_t *)dt_psram_malloc(sizeof(yami_config_t));
+    const yami_config_t *cfg_ref = &ctx->cfg;
     char *title = (char *)dt_psram_calloc(1U, 128U);
     char *reply_md = (char *)dt_psram_calloc(1U, 4096U);
     char *say_text = (char *)dt_psram_calloc(1U, 512U);
     char *dl_url = (char *)dt_psram_calloc(1U, 1024U);
-    if (!cfg_copy || !title || !reply_md || !say_text || !dl_url) {
-        free(cfg_copy);
+    if (!title || !reply_md || !say_text || !dl_url) {
         free(title);
         free(reply_md);
         free(say_text);
@@ -1473,10 +1561,6 @@ static void dt_process_work_item(yami_dt_work_item_t *item)
         return;
     }
 
-    dt_lock();
-    *cfg_copy = s_cfg;
-    dt_unlock();
-
     dt_utf8_copy_safe(title, 128U, "芽米回复");
     bool wants_desk = false;
     bool handled_slash = false;
@@ -1484,9 +1568,9 @@ static void dt_process_work_item(yami_dt_work_item_t *item)
     char lan_ip[48] = {0};
     dt_get_lan_ip(lan_ip, sizeof(lan_ip));
 
-    if (!item->msg.has_image) {
+    if (!item->msg.has_image && item->msg.text[0] != '\0') {
         handled_slash = yami_dingtalk_try_slash_cmd(
-            cfg_copy,
+            cfg_ref,
             item->msg.text,
             item->effective_sender,
             lan_ip,
@@ -1498,7 +1582,7 @@ static void dt_process_work_item(yami_dt_work_item_t *item)
     }
 
     if (handled_slash) {
-        if (say_text[0] != '\0') {
+        if (say_text[0] != '\0' && !dt_ctx_should_stop(ctx)) {
             esp_err_t serr = dt_speak_text(say_text);
             if (serr != ESP_OK) {
                 size_t cur = strlen(reply_md);
@@ -1508,11 +1592,17 @@ static void dt_process_work_item(yami_dt_work_item_t *item)
                 }
             }
         }
+    } else if (!item->msg.has_image && item->msg.text[0] == '\0') {
+        dt_utf8_copy_safe(title, 128U, "暂不支持该消息类型");
+        dt_utf8_copy_safe(
+            reply_md, 4096U,
+            "芽米目前仅支持**文字**、**图片**或**图文消息**，暂不支持语音条、视频或文件消息，请发送文字或截图后再试。"
+        );
     } else {
         bool image_ready = true;
         if (item->msg.has_image) {
             esp_err_t derr = dt_get_download_url(
-                cfg_copy, item->msg.download_code, item->msg.robot_code, dl_url, 1024U
+                cfg_ref, item->msg.download_code, item->msg.robot_code, dl_url, 1024U
             );
             if (derr != ESP_OK || !dl_url[0]) {
                 image_ready = false;
@@ -1523,7 +1613,7 @@ static void dt_process_work_item(yami_dt_work_item_t *item)
 
         if (image_ready) {
             esp_err_t aerr = dt_run_ai_turn(
-                cfg_copy,
+                cfg_ref,
                 item->msg.text,
                 dl_url[0] ? dl_url : NULL,
                 reply_md,
@@ -1537,13 +1627,13 @@ static void dt_process_work_item(yami_dt_work_item_t *item)
         }
     }
 
-    if (wants_desk && cfg_copy->desk_chk_ok) {
+    if (wants_desk && cfg_ref->desk_chk_ok && !dt_ctx_should_stop(ctx)) {
         uint8_t *jpeg = NULL;
         size_t jpeg_len = 0U;
         esp_err_t cerr = dt_capture_jpeg(&jpeg, &jpeg_len);
         if (cerr == ESP_OK && jpeg && jpeg_len > 0U) {
             char media_id[192] = {0};
-            esp_err_t uerr = dt_upload_media_jpeg(cfg_copy, jpeg, jpeg_len, media_id, sizeof(media_id));
+            esp_err_t uerr = dt_upload_media_jpeg(cfg_ref, jpeg, jpeg_len, media_id, sizeof(media_id));
             free(jpeg);
             jpeg = NULL;
             if (uerr == ESP_OK && media_id[0]) {
@@ -1582,8 +1672,8 @@ static void dt_process_work_item(yami_dt_work_item_t *item)
     if (item->append_id_hint && item->effective_sender[0]) {
         bool emit_hint = false;
         dt_lock();
-        if (!s_id_hint_sent) {
-            s_id_hint_sent = true;
+        if (!ctx->id_hint_sent) {
+            ctx->id_hint_sent = true;
             emit_hint = true;
         }
         dt_unlock();
@@ -1606,7 +1696,6 @@ static void dt_process_work_item(yami_dt_work_item_t *item)
         );
     }
 
-    free(cfg_copy);
     free(title);
     free(reply_md);
     free(say_text);
@@ -1614,62 +1703,66 @@ static void dt_process_work_item(yami_dt_work_item_t *item)
     free(item);
 }
 
-static bool dt_should_stop(void)
+static void dt_worker_loop(yami_dt_run_ctx_t *ctx)
 {
-    dt_lock();
-    bool stop = s_stop_requested;
-    dt_unlock();
-    return stop;
-}
-
-static void dt_worker_loop(void)
-{
-    while (!dt_should_stop()) {
-        yami_dt_work_item_t *item = dt_queue_pop(200);
+    while (!dt_ctx_should_stop(ctx)) {
+        yami_dt_work_item_t *item = dt_queue_pop_ctx(ctx, 200);
         if (item) {
-            dt_process_work_item(item);
+            dt_process_work_item(ctx, item);
         }
     }
-    dt_queue_drain();
+    dt_queue_drain_ctx(ctx);
 }
 
-static void dt_rx_loop(void)
+static void dt_rx_loop(yami_dt_run_ctx_t *ctx)
 {
     uint8_t *rx_buf = (uint8_t *)dt_psram_malloc(DT_WS_RX_BUF_CAP);
     char *data_json = (char *)dt_psram_malloc(DT_FRAME_DATA_CAP);
     char *reply_buf = (char *)dt_psram_malloc(4096U);
     char *ws_url = (char *)dt_psram_malloc(2048U);
     dt_ws_handle_t *ws = (dt_ws_handle_t *)dt_psram_calloc(1U, sizeof(dt_ws_handle_t));
-    yami_config_t *cfg_copy = (yami_config_t *)dt_psram_malloc(sizeof(yami_config_t));
 
-    if (!rx_buf || !data_json || !reply_buf || !ws_url || !ws || !cfg_copy) {
+    if (!ctx || !rx_buf || !data_json || !reply_buf || !ws_url || !ws) {
         free(rx_buf);
         free(data_json);
         free(reply_buf);
         free(ws_url);
         free(ws);
-        free(cfg_copy);
         return;
     }
 
     int backoff_ms = DT_BACKOFF_MIN_MS;
+    const yami_config_t *cfg_ref = &ctx->cfg;
 
-    while (!dt_should_stop()) {
-        dt_lock();
-        *cfg_copy = s_cfg;
-        dt_unlock();
-
-        if (!cfg_copy->dt_enabled || !cfg_copy->dt_client_id[0] || !cfg_copy->dt_client_secret[0]) {
+    while (!dt_ctx_should_stop(ctx)) {
+        if (!cfg_ref->dt_enabled || !cfg_ref->dt_client_id[0] || !cfg_ref->dt_client_secret[0]) {
             dt_sleep_ms(500);
             continue;
         }
 
-        if (dt_gateway_open_url(cfg_copy, ws_url, 2048U) != ESP_OK ||
+        /* Ensure previous generation's Stream WS is closed before opening a new one (max TLS <= 2) */
+        while (!dt_ctx_should_stop(ctx)) {
+            dt_lock();
+            bool busy = s_ws_active;
+            if (!busy && !ctx->stop_requested) {
+                s_ws_active = true;
+                dt_unlock();
+                break;
+            }
+            dt_unlock();
+            dt_sleep_ms(20);
+        }
+        if (dt_ctx_should_stop(ctx)) {
+            break;
+        }
+
+        if (dt_gateway_open_url(cfg_ref, ws_url, 2048U) != ESP_OK ||
             dt_ws_connect_url(ws, ws_url, 10000) != 0) {
             dt_lock();
-            s_connected = false;
+            s_ws_active = false;
+            ctx->connected = false;
             dt_unlock();
-            for (int elapsed = 0; elapsed < backoff_ms && !dt_should_stop(); elapsed += 200) {
+            for (int elapsed = 0; elapsed < backoff_ms && !dt_ctx_should_stop(ctx); elapsed += 200) {
                 dt_sleep_ms(200);
             }
             backoff_ms *= 2;
@@ -1680,11 +1773,13 @@ static void dt_rx_loop(void)
         }
 
         dt_lock();
-        s_connected = true;
+        if (!ctx->stop_requested) {
+            ctx->connected = true;
+        }
         dt_unlock();
         backoff_ms = DT_BACKOFF_MIN_MS;
 
-        while (!dt_should_stop()) {
+        while (!dt_ctx_should_stop(ctx)) {
             uint8_t opcode = 0U;
             size_t rx_len = 0U;
             int rrc = dt_ws_recv_frame(ws, &opcode, rx_buf, DT_WS_RX_BUF_CAP - 1U, &rx_len, 500);
@@ -1734,22 +1829,14 @@ static void dt_rx_loop(void)
                 if (!item) {
                     continue;
                 }
-                if (!yami_dingtalk_extract_message(data_json, cfg_copy->dt_client_id, &item->msg)) {
+                if (!yami_dingtalk_extract_message(data_json, cfg_ref->dt_client_id, &item->msg)) {
                     free(item);
                     continue;
                 }
 
-                bool is_dup = false;
-                dt_lock();
-                is_dup = yami_dingtalk_dedup_seen_or_add(&s_dedup, item->msg.msg_id);
-                dt_unlock();
-                if (is_dup) {
-                    free(item);
-                    continue;
-                }
-
+                /* Auth BEFORE dedup so unauthorized group messages cannot evict valid IDs from the 16-entry ring */
                 if (!yami_dingtalk_check_auth(
-                        cfg_copy->dt_guardian_ids,
+                        cfg_ref->dt_guardian_ids,
                         item->msg.sender_id,
                         item->msg.sender_staff_id,
                         item->msg.conversation_type,
@@ -1764,6 +1851,15 @@ static void dt_rx_loop(void)
                     continue;
                 }
 
+                bool is_dup = false;
+                dt_lock();
+                is_dup = yami_dingtalk_dedup_seen_or_add(&s_dedup, item->msg.msg_id);
+                dt_unlock();
+                if (is_dup) {
+                    free(item);
+                    continue;
+                }
+
                 if (item->msg.session_webhook[0]) {
                     int64_t wh_now = dt_now_ms();
                     dt_lock();
@@ -1772,19 +1868,22 @@ static void dt_rx_loop(void)
                     dt_unlock();
                 }
 
-                if (!dt_queue_push(item)) {
+                if (!dt_queue_push_ctx(ctx, item)) {
                     free(item);
                 }
             }
         }
 
         dt_lock();
-        s_connected = false;
+        ctx->connected = false;
         dt_unlock();
         dt_ws_close(ws);
+        dt_lock();
+        s_ws_active = false;
+        dt_unlock();
 
-        if (!dt_should_stop()) {
-            for (int elapsed = 0; elapsed < backoff_ms && !dt_should_stop(); elapsed += 200) {
+        if (!dt_ctx_should_stop(ctx)) {
+            for (int elapsed = 0; elapsed < backoff_ms && !dt_ctx_should_stop(ctx); elapsed += 200) {
                 dt_sleep_ms(200);
             }
             backoff_ms *= 2;
@@ -1799,41 +1898,50 @@ static void dt_rx_loop(void)
     free(reply_buf);
     free(ws_url);
     free(ws);
-    free(cfg_copy);
 }
 
 #ifdef YAMI_HOST_TEST
 static void *host_rx_entry(void *arg)
 {
-    (void)arg;
-    dt_rx_loop();
+    yami_dt_run_ctx_t *ctx = (yami_dt_run_ctx_t *)arg;
+    dt_rx_loop(ctx);
+    dt_lock();
+    ctx->rx_exited = true;
+    dt_unlock();
+    dt_ctx_release(ctx);
     return NULL;
 }
 
 static void *host_worker_entry(void *arg)
 {
-    (void)arg;
-    dt_worker_loop();
+    yami_dt_run_ctx_t *ctx = (yami_dt_run_ctx_t *)arg;
+    dt_worker_loop(ctx);
+    dt_lock();
+    ctx->worker_exited = true;
+    dt_unlock();
+    dt_ctx_release(ctx);
     return NULL;
 }
 #else
 static void target_rx_entry(void *arg)
 {
-    (void)arg;
-    dt_rx_loop();
+    yami_dt_run_ctx_t *ctx = (yami_dt_run_ctx_t *)arg;
+    dt_rx_loop(ctx);
     dt_lock();
-    s_rx_task = NULL;
+    ctx->rx_exited = true;
     dt_unlock();
+    dt_ctx_release(ctx);
     vTaskDelete(NULL);
 }
 
 static void target_worker_entry(void *arg)
 {
-    (void)arg;
-    dt_worker_loop();
+    yami_dt_run_ctx_t *ctx = (yami_dt_run_ctx_t *)arg;
+    dt_worker_loop(ctx);
     dt_lock();
-    s_worker_task = NULL;
+    ctx->worker_exited = true;
     dt_unlock();
+    dt_ctx_release(ctx);
     vTaskDelete(NULL);
 }
 #endif
@@ -1849,72 +1957,100 @@ esp_err_t yami_dingtalk_start(const yami_config_t *cfg)
 
     yami_dingtalk_stop();
 
+    yami_dt_run_ctx_t *ctx = (yami_dt_run_ctx_t *)dt_psram_calloc(1U, sizeof(yami_dt_run_ctx_t));
+    if (!ctx) {
+        return ESP_ERR_NO_MEM;
+    }
+    ctx->cfg = *cfg;
+    ctx->stop_requested = false;
+    ctx->connected = false;
+    ctx->id_hint_sent = false;
+    ctx->rx_exited = false;
+    ctx->worker_exited = false;
+    ctx->refcount = 1; /* s_active_run reference */
+
+#ifdef YAMI_HOST_TEST
+    if (pthread_mutex_init(&ctx->q_mutex, NULL) != 0) {
+        free(ctx);
+        return ESP_ERR_NO_MEM;
+    }
+    if (pthread_cond_init(&ctx->q_cond, NULL) != 0) {
+        pthread_mutex_destroy(&ctx->q_mutex);
+        free(ctx);
+        return ESP_ERR_NO_MEM;
+    }
+#else
+    ctx->work_queue = xQueueCreate(DT_WORK_QUEUE_LEN, sizeof(yami_dt_work_item_t *));
+    if (!ctx->work_queue) {
+        free(ctx);
+        return ESP_ERR_NO_MEM;
+    }
+#endif
+
     dt_lock();
     s_cfg = *cfg;
     s_has_cfg = true;
-    s_stop_requested = false;
-    s_connected = false;
-    s_id_hint_sent = false;
-    s_running = true;
+    ctx->gen_id = s_next_gen_id++;
+    s_live_ctx_count++;
+    s_active_run = ctx;
+    ctx->refcount++; /* worker ref */
     dt_unlock();
 
 #ifdef YAMI_HOST_TEST
-    if (pthread_create(&s_worker_thread, NULL, host_worker_entry, NULL) != 0) {
+    pthread_t wt;
+    if (pthread_create(&wt, NULL, host_worker_entry, ctx) != 0) {
         dt_lock();
-        s_running = false;
+        if (s_active_run == ctx) s_active_run = NULL;
+        ctx->stop_requested = true;
+        ctx->refcount--; /* worker never started */
         dt_unlock();
+        dt_ctx_release(ctx);
         return ESP_FAIL;
     }
-    if (pthread_create(&s_rx_thread, NULL, host_rx_entry, NULL) != 0) {
+    pthread_detach(wt);
+
+    dt_lock();
+    ctx->refcount++; /* rx ref */
+    dt_unlock();
+
+    pthread_t rt;
+    if (pthread_create(&rt, NULL, host_rx_entry, ctx) != 0) {
         dt_lock();
-        s_stop_requested = true;
+        if (s_active_run == ctx) s_active_run = NULL;
+        ctx->stop_requested = true;
+        ctx->refcount--; /* rx never started */
         dt_unlock();
-        pthread_mutex_lock(&s_q_mutex);
-        pthread_cond_broadcast(&s_q_cond);
-        pthread_mutex_unlock(&s_q_mutex);
-        pthread_join(s_worker_thread, NULL);
-        dt_lock();
-        s_running = false;
-        dt_unlock();
+        dt_queue_wake_ctx(ctx);
+        dt_ctx_release(ctx); /* worker drops the remaining ref on exit */
         return ESP_FAIL;
     }
-    s_threads_started = true;
+    pthread_detach(rt);
     return ESP_OK;
 #else
-    s_work_queue = xQueueCreate(DT_WORK_QUEUE_LEN, sizeof(yami_dt_work_item_t *));
-    if (!s_work_queue) {
-        dt_lock();
-        s_running = false;
-        dt_unlock();
-        return ESP_ERR_NO_MEM;
-    }
     if (xTaskCreatePinnedToCore(target_worker_entry, "yami_dt_worker",
-                                DT_WORKER_STACK_BYTES, NULL, 4, &s_worker_task, tskNO_AFFINITY) != pdPASS) {
-        vQueueDelete(s_work_queue);
-        s_work_queue = NULL;
+                                DT_WORKER_STACK_BYTES, ctx, 4, NULL, tskNO_AFFINITY) != pdPASS) {
         dt_lock();
-        s_running = false;
+        if (s_active_run == ctx) s_active_run = NULL;
+        ctx->stop_requested = true;
+        ctx->refcount--; /* worker never started */
         dt_unlock();
+        dt_ctx_release(ctx);
         return ESP_ERR_NO_MEM;
     }
+
+    dt_lock();
+    ctx->refcount++; /* rx ref */
+    dt_unlock();
+
     if (xTaskCreatePinnedToCore(target_rx_entry, "yami_dt_rx",
-                                DT_RX_STACK_BYTES, NULL, 5, &s_rx_task, tskNO_AFFINITY) != pdPASS) {
+                                DT_RX_STACK_BYTES, ctx, 5, NULL, tskNO_AFFINITY) != pdPASS) {
         dt_lock();
-        s_stop_requested = true;
+        if (s_active_run == ctx) s_active_run = NULL;
+        ctx->stop_requested = true;
+        ctx->refcount--; /* rx never started */
         dt_unlock();
-        for (int i = 0; i < 30; i++) {
-            dt_lock();
-            bool w_alive = (s_worker_task != NULL);
-            dt_unlock();
-            if (!w_alive) break;
-            dt_sleep_ms(50);
-        }
-        dt_queue_drain();
-        vQueueDelete(s_work_queue);
-        s_work_queue = NULL;
-        dt_lock();
-        s_running = false;
-        dt_unlock();
+        dt_queue_wake_ctx(ctx);
+        dt_ctx_release(ctx); /* worker owns the remaining ref and cleans up ctx + queue */
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
@@ -1924,52 +2060,40 @@ esp_err_t yami_dingtalk_start(const yami_config_t *cfg)
 void yami_dingtalk_stop(void)
 {
     dt_lock();
-    bool was_running = s_running;
-    s_stop_requested = true;
-    s_connected = false;
+    yami_dt_run_ctx_t *ctx = s_active_run;
+    s_active_run = NULL;
+    if (ctx) {
+        ctx->stop_requested = true; /* monotonic: NEVER reset to false */
+        ctx->connected = false;
+    }
     dt_unlock();
 
-    if (!was_running) {
+    if (!ctx) {
         return;
     }
 
-#ifdef YAMI_HOST_TEST
-    pthread_mutex_lock(&s_q_mutex);
-    pthread_cond_broadcast(&s_q_cond);
-    pthread_mutex_unlock(&s_q_mutex);
-    if (s_threads_started) {
-        pthread_join(s_rx_thread, NULL);
-        pthread_join(s_worker_thread, NULL);
-        s_threads_started = false;
-    }
-#else
-    for (int i = 0; i < 80; i++) {
+    dt_queue_wake_ctx(ctx);
+
+    /* Wait briefly for RX (500ms recv timeout) and fast worker exits; slow blocked worker releases ctx safely later */
+    for (int i = 0; i < 40; i++) {
         dt_lock();
-        bool alive = (s_rx_task != NULL || s_worker_task != NULL);
+        bool rx_done = ctx->rx_exited;
+        bool w_done = ctx->worker_exited;
+        bool ws_busy = s_ws_active;
         dt_unlock();
-        if (!alive) {
+        if (rx_done && !ws_busy && (w_done || i >= 15)) {
             break;
         }
-        dt_sleep_ms(50);
+        dt_sleep_ms(25);
     }
-    dt_queue_drain();
-    if (s_work_queue) {
-        vQueueDelete(s_work_queue);
-        s_work_queue = NULL;
-    }
-#endif
 
-    dt_lock();
-    s_running = false;
-    s_stop_requested = false;
-    s_connected = false;
-    dt_unlock();
+    dt_ctx_release(ctx);
 }
 
 bool yami_dingtalk_is_connected(void)
 {
     dt_lock();
-    bool conn = s_connected;
+    bool conn = (s_active_run != NULL && !s_active_run->stop_requested && s_active_run->connected);
     dt_unlock();
     return conn;
 }
@@ -2027,16 +2151,35 @@ void yami_dingtalk_host_set_cached_webhook(const char *url, int64_t saved_ms)
     dt_unlock();
 }
 
+bool yami_dingtalk_host_wait_all_exited(int timeout_ms)
+{
+    dt_lock();
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    int rc = 0;
+    while (s_live_ctx_count > 0 && rc == 0) {
+        rc = pthread_cond_timedwait(&s_lifecycle_cond, &s_dt_mutex, &ts);
+    }
+    bool done = (s_live_ctx_count == 0);
+    dt_unlock();
+    return done;
+}
+
 void yami_dingtalk_host_reset_state(void)
 {
     yami_dingtalk_stop();
+    (void)yami_dingtalk_host_wait_all_exited(3000);
     dt_lock();
     memset(&s_cfg, 0, sizeof(s_cfg));
     s_has_cfg = false;
-    s_running = false;
-    s_stop_requested = false;
-    s_connected = false;
-    s_id_hint_sent = false;
+    s_active_run = NULL;
+    s_ws_active = false;
     s_token[0] = '\0';
     s_token_cid[0] = '\0';
     s_token_expire_ms = 0;
@@ -2044,7 +2187,6 @@ void yami_dingtalk_host_reset_state(void)
     s_last_webhook_ms = -1;
     memset(&s_dedup, 0, sizeof(s_dedup));
     dt_unlock();
-    dt_queue_drain();
     s_host_http_fn = NULL;
     s_host_http_ctx = NULL;
     s_host_ws_connect_fn = NULL;

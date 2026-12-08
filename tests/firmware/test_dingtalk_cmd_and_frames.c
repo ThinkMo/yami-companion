@@ -531,24 +531,28 @@ static void test_auth_whitelist_vs_solo_chat(void)
 
 typedef struct {
     pthread_mutex_t mu;
+    pthread_cond_t cv;
     int http_calls;
-    char urls[24][256];
-    char auth_tokens[24][128];
-    char bodies[24][4096];
+    char urls[32][256];
+    char auth_tokens[32][128];
+    char bodies[32][4096];
     int next_http_status;
     char next_http_resp[1024];
 
     int ws_connects;
     int ws_sends;
-    char ws_sent[24][2048];
+    char ws_sent[32][2048];
     int ws_closes;
     int ws_rx_idx;
     int ws_rx_total;
-    char ws_rx_frames[12][2048];
+    char ws_rx_frames[32][2048];
 
     int ai_calls;
     char last_ai_text[512];
     char last_ai_img_url[256];
+    bool block_first_ai;
+    bool ai_entered;
+    bool ai_release;
 
     int speak_calls;
     char last_spoken[256];
@@ -560,9 +564,11 @@ static dt_mock_ctx_t g_mock;
 
 static void mock_reset(void)
 {
+    pthread_cond_destroy(&g_mock.cv);
     pthread_mutex_destroy(&g_mock.mu);
     memset(&g_mock, 0, sizeof(g_mock));
     pthread_mutex_init(&g_mock.mu, NULL);
+    pthread_cond_init(&g_mock.cv, NULL);
     g_mock.next_http_status = 200;
 }
 
@@ -582,7 +588,7 @@ static int mock_http(
     (void)content_type;
     (void)ctx;
     pthread_mutex_lock(&g_mock.mu);
-    int idx = g_mock.http_calls < 24 ? g_mock.http_calls : 23;
+    int idx = g_mock.http_calls < 32 ? g_mock.http_calls : 31;
     g_mock.http_calls++;
     snprintf(g_mock.urls[idx], sizeof(g_mock.urls[idx]), "%s", url ? url : "");
     snprintf(g_mock.auth_tokens[idx], sizeof(g_mock.auth_tokens[idx]), "%s", auth_token ? auth_token : "");
@@ -638,7 +644,7 @@ static int mock_ws_send(const char *text, void *ctx)
 {
     (void)ctx;
     pthread_mutex_lock(&g_mock.mu);
-    if (g_mock.ws_sends < 24) {
+    if (g_mock.ws_sends < 32) {
         snprintf(g_mock.ws_sent[g_mock.ws_sends], sizeof(g_mock.ws_sent[0]), "%s", text ? text : "");
     }
     g_mock.ws_sends++;
@@ -687,9 +693,17 @@ static esp_err_t mock_ai_turn(
     (void)cfg;
     (void)ctx;
     pthread_mutex_lock(&g_mock.mu);
+    bool should_block = (g_mock.block_first_ai && g_mock.ai_calls == 0);
     g_mock.ai_calls++;
     snprintf(g_mock.last_ai_text, sizeof(g_mock.last_ai_text), "%s", user_text ? user_text : "");
     snprintf(g_mock.last_ai_img_url, sizeof(g_mock.last_ai_img_url), "%s", image_download_url ? image_download_url : "");
+    if (should_block) {
+        g_mock.ai_entered = true;
+        pthread_cond_broadcast(&g_mock.cv);
+        while (!g_mock.ai_release) {
+            pthread_cond_wait(&g_mock.cv, &g_mock.mu);
+        }
+    }
     pthread_mutex_unlock(&g_mock.mu);
     if (out_wants_desk_check) *out_wants_desk_check = false;
     snprintf(out_reply_md, md_cap, "已收到图片与文字并完成解析。");
@@ -960,6 +974,190 @@ static void test_stream_rx_worker_end_to_end(void)
     pthread_mutex_unlock(&g_mock.mu);
 
     yami_dingtalk_stop();
+    assert(yami_dingtalk_host_wait_all_exited(3000));
+    cleanup_dir(dir);
+}
+
+static void test_auth_before_dedup_and_unsupported_msgtype(void)
+{
+    char dir[128];
+    init_local_test_env(dir, sizeof(dir));
+    yami_dingtalk_host_reset_state();
+    mock_reset();
+
+    yami_dingtalk_host_set_http_mock(mock_http, NULL);
+    yami_dingtalk_host_set_ws_mock(mock_ws_connect, mock_ws_send, mock_ws_recv, mock_ws_close, NULL);
+    yami_dingtalk_host_set_ai_mock(mock_ai_turn, NULL);
+    yami_dingtalk_host_set_now_ms(40000000LL);
+
+    /* Frame 0: valid authorized message m_auth_keep */
+    snprintf(g_mock.ws_rx_frames[0], sizeof(g_mock.ws_rx_frames[0]),
+             "{\"type\":\"CALLBACK\",\"headers\":{\"messageId\":\"k0\",\"topic\":\"/v1.0/im/bot/messages/get\"},"
+             "\"data\":\"{\\\"msgId\\\":\\\"m_auth_keep\\\",\\\"msgtype\\\":\\\"text\\\",\\\"senderId\\\":\\\"s1\\\",\\\"senderStaffId\\\":\\\"st1\\\","
+             "\\\"conversationType\\\":\\\"1\\\",\\\"sessionWebhook\\\":\\\"https://oapi.dingtalk.com/robot/sendBySession?s=keep1\\\","
+             "\\\"text\\\":{\\\"content\\\":\\\"/tasks\\\"}}\"}");
+
+    /* Frames 1..18: 18 unauthorized group messages with distinct msgIds (must NOT evict m_auth_keep from 16-entry ring) */
+    for (int i = 0; i < 18; i++) {
+        snprintf(g_mock.ws_rx_frames[1 + i], sizeof(g_mock.ws_rx_frames[0]),
+                 "{\"type\":\"CALLBACK\",\"headers\":{\"messageId\":\"u_%d\",\"topic\":\"/v1.0/im/bot/messages/get\"},"
+                 "\"data\":\"{\\\"msgId\\\":\\\"unauth_id_%d\\\",\\\"msgtype\\\":\\\"text\\\",\\\"senderId\\\":\\\"bad\\\",\\\"senderStaffId\\\":\\\"bad_st\\\","
+                 "\\\"conversationType\\\":\\\"2\\\",\\\"sessionWebhook\\\":\\\"https://oapi.dingtalk.com/robot/sendBySession?s=unauth_%d\\\","
+                 "\\\"text\\\":{\\\"content\\\":\\\"/clear\\\"}}\"}",
+                 i, i, i);
+    }
+
+    /* Frame 19: duplicate of m_auth_keep (must STILL be deduplicated!) */
+    snprintf(g_mock.ws_rx_frames[19], sizeof(g_mock.ws_rx_frames[0]),
+             "{\"type\":\"CALLBACK\",\"headers\":{\"messageId\":\"k1\",\"topic\":\"/v1.0/im/bot/messages/get\"},"
+             "\"data\":\"{\\\"msgId\\\":\\\"m_auth_keep\\\",\\\"msgtype\\\":\\\"text\\\",\\\"senderId\\\":\\\"s1\\\",\\\"senderStaffId\\\":\\\"st1\\\","
+             "\\\"conversationType\\\":\\\"1\\\",\\\"sessionWebhook\\\":\\\"https://oapi.dingtalk.com/robot/sendBySession?s=keep_dup\\\","
+             "\\\"text\\\":{\\\"content\\\":\\\"/tasks\\\"}}\"}");
+
+    /* Frame 20: unsupported msgtype ("audio") -> must short-circuit without calling AI */
+    snprintf(g_mock.ws_rx_frames[20], sizeof(g_mock.ws_rx_frames[0]),
+             "{\"type\":\"CALLBACK\",\"headers\":{\"messageId\":\"aud1\",\"topic\":\"/v1.0/im/bot/messages/get\"},"
+             "\"data\":\"{\\\"msgId\\\":\\\"m_audio\\\",\\\"msgtype\\\":\\\"audio\\\",\\\"senderId\\\":\\\"s1\\\",\\\"senderStaffId\\\":\\\"st1\\\","
+             "\\\"conversationType\\\":\\\"1\\\",\\\"sessionWebhook\\\":\\\"https://oapi.dingtalk.com/robot/sendBySession?s=audio1\\\","
+             "\\\"content\\\":{\\\"duration\\\":3000}}\"}");
+    g_mock.ws_rx_total = 21;
+
+    yami_config_t cfg = make_dt_cfg(false);
+    snprintf(cfg.dt_guardian_ids, sizeof(cfg.dt_guardian_ids), "st1");
+    assert(yami_dingtalk_start(&cfg) == ESP_OK);
+
+    for (int i = 0; i < 60; i++) {
+        pthread_mutex_lock(&g_mock.mu);
+        bool done = (g_mock.ws_sends >= 21 && g_mock.http_calls >= 3);
+        pthread_mutex_unlock(&g_mock.mu);
+        if (done) break;
+        usleep(30000);
+    }
+
+    pthread_mutex_lock(&g_mock.mu);
+    assert(g_mock.ws_sends == 21);
+    assert(g_mock.ai_calls == 0);
+    int keep1_hits = 0;
+    int keep_dup_hits = 0;
+    bool saw_unsupported = false;
+    for (int i = 0; i < g_mock.http_calls && i < 32; i++) {
+        if (strstr(g_mock.urls[i], "sendBySession?s=keep1")) keep1_hits++;
+        if (strstr(g_mock.urls[i], "sendBySession?s=keep_dup")) keep_dup_hits++;
+        if (strstr(g_mock.urls[i], "sendBySession?s=audio1") &&
+            strstr(g_mock.bodies[i], "暂不支持") != NULL) {
+            saw_unsupported = true;
+        }
+    }
+    assert(keep1_hits == 1);
+    assert(keep_dup_hits == 0);
+    assert(saw_unsupported);
+    pthread_mutex_unlock(&g_mock.mu);
+
+    yami_dingtalk_stop();
+    assert(yami_dingtalk_host_wait_all_exited(3000));
+    cleanup_dir(dir);
+}
+
+static void test_lifecycle_generation_isolation_and_slow_worker(void)
+{
+    char dir[128];
+    init_local_test_env(dir, sizeof(dir));
+    yami_dingtalk_host_reset_state();
+    mock_reset();
+
+    yami_dingtalk_host_set_http_mock(mock_http, NULL);
+    yami_dingtalk_host_set_ws_mock(mock_ws_connect, mock_ws_send, mock_ws_recv, mock_ws_close, NULL);
+    yami_dingtalk_host_set_ai_mock(mock_ai_turn, NULL);
+    yami_dingtalk_host_set_now_ms(50000000LL);
+    g_mock.block_first_ai = true;
+
+    /* Gen 1: send natural-language message that blocks inside mock_ai_turn */
+    snprintf(g_mock.ws_rx_frames[0], sizeof(g_mock.ws_rx_frames[0]),
+             "{\"type\":\"CALLBACK\",\"headers\":{\"messageId\":\"g1_m1\",\"topic\":\"/v1.0/im/bot/messages/get\"},"
+             "\"data\":\"{\\\"msgId\\\":\\\"gen1_msg_1\\\",\\\"msgtype\\\":\\\"text\\\",\\\"senderId\\\":\\\"s1\\\",\\\"senderStaffId\\\":\\\"st1\\\","
+             "\\\"conversationType\\\":\\\"1\\\",\\\"sessionWebhook\\\":\\\"https://oapi.dingtalk.com/robot/sendBySession?s=g1\\\","
+             "\\\"text\\\":{\\\"content\\\":\\\"帮我看看今天的作业\\\"}}\"}");
+    g_mock.ws_rx_total = 1;
+
+    yami_config_t cfg = make_dt_cfg(false);
+    snprintf(cfg.dt_guardian_ids, sizeof(cfg.dt_guardian_ids), "st1");
+    assert(yami_dingtalk_start(&cfg) == ESP_OK);
+
+    /* Wait until Gen 1 worker is actively blocked inside mock_ai_turn */
+    pthread_mutex_lock(&g_mock.mu);
+    while (!g_mock.ai_entered) {
+        pthread_cond_wait(&g_mock.cv, &g_mock.mu);
+    }
+    pthread_mutex_unlock(&g_mock.mu);
+
+    /* Stop Gen 1 and immediately start Gen 2 WHILE Gen 1 worker is still blocked */
+    yami_dingtalk_stop();
+    assert(yami_dingtalk_is_connected() == false);
+
+    pthread_mutex_lock(&g_mock.mu);
+    snprintf(g_mock.ws_rx_frames[1], sizeof(g_mock.ws_rx_frames[1]),
+             "{\"type\":\"CALLBACK\",\"headers\":{\"messageId\":\"g2_m1\",\"topic\":\"/v1.0/im/bot/messages/get\"},"
+             "\"data\":\"{\\\"msgId\\\":\\\"gen2_msg_1\\\",\\\"msgtype\\\":\\\"text\\\",\\\"senderId\\\":\\\"s1\\\",\\\"senderStaffId\\\":\\\"st1\\\","
+             "\\\"conversationType\\\":\\\"1\\\",\\\"sessionWebhook\\\":\\\"https://oapi.dingtalk.com/robot/sendBySession?s=g2_tasks\\\","
+             "\\\"text\\\":{\\\"content\\\":\\\"/tasks\\\"}}\"}");
+    g_mock.ws_rx_total = 2;
+    pthread_mutex_unlock(&g_mock.mu);
+
+    assert(yami_dingtalk_start(&cfg) == ESP_OK);
+
+    /* Gen 2 connects and processes /tasks even while Gen 1 worker is still blocked */
+    for (int i = 0; i < 60; i++) {
+        pthread_mutex_lock(&g_mock.mu);
+        bool g2_replied = false;
+        for (int k = 0; k < g_mock.http_calls && k < 32; k++) {
+            if (strstr(g_mock.urls[k], "sendBySession?s=g2_tasks")) {
+                g2_replied = true;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_mock.mu);
+        if (g2_replied && yami_dingtalk_is_connected()) break;
+        usleep(30000);
+    }
+    assert(yami_dingtalk_is_connected() == true);
+
+    /* Now unblock Gen 1 worker: Gen 1 sees its own stop_requested==true permanently and exits without harming Gen 2 */
+    pthread_mutex_lock(&g_mock.mu);
+    g_mock.ai_release = true;
+    pthread_cond_broadcast(&g_mock.cv);
+    pthread_mutex_unlock(&g_mock.mu);
+
+    usleep(80000);
+    assert(yami_dingtalk_is_connected() == true);
+
+    /* Gen 2 continues operating cleanly after Gen 1 exits */
+    pthread_mutex_lock(&g_mock.mu);
+    snprintf(g_mock.ws_rx_frames[2], sizeof(g_mock.ws_rx_frames[2]),
+             "{\"type\":\"CALLBACK\",\"headers\":{\"messageId\":\"g2_m2\",\"topic\":\"/v1.0/im/bot/messages/get\"},"
+             "\"data\":\"{\\\"msgId\\\":\\\"gen2_msg_2\\\",\\\"msgtype\\\":\\\"text\\\",\\\"senderId\\\":\\\"s1\\\",\\\"senderStaffId\\\":\\\"st1\\\","
+             "\\\"conversationType\\\":\\\"1\\\",\\\"sessionWebhook\\\":\\\"https://oapi.dingtalk.com/robot/sendBySession?s=g2_status\\\","
+             "\\\"text\\\":{\\\"content\\\":\\\"/status\\\"}}\"}");
+    g_mock.ws_rx_total = 3;
+    pthread_mutex_unlock(&g_mock.mu);
+
+    bool saw_g2_status = false;
+    for (int i = 0; i < 60; i++) {
+        pthread_mutex_lock(&g_mock.mu);
+        for (int k = 0; k < g_mock.http_calls && k < 32; k++) {
+            if (strstr(g_mock.urls[k], "sendBySession?s=g2_status")) {
+                saw_g2_status = true;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_mock.mu);
+        if (saw_g2_status) break;
+        usleep(30000);
+    }
+    assert(saw_g2_status);
+
+    yami_dingtalk_stop();
+    assert(yami_dingtalk_is_connected() == false);
+    assert(yami_dingtalk_host_wait_all_exited(3000) == true);
     cleanup_dir(dir);
 }
 
@@ -975,6 +1173,8 @@ int main(void)
     RUN_TEST(test_auth_whitelist_vs_solo_chat);
     RUN_TEST(test_token_and_push_alert);
     RUN_TEST(test_stream_rx_worker_end_to_end);
+    RUN_TEST(test_auth_before_dedup_and_unsupported_msgtype);
+    RUN_TEST(test_lifecycle_generation_isolation_and_slow_worker);
 #endif
     printf("ALL_DINGTALK_TESTS_PASSED (%d tests)\n", s_tests_run);
     return 0;

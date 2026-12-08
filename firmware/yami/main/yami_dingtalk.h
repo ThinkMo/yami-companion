@@ -168,6 +168,7 @@ void yami_dingtalk_host_set_speak_mock(yami_dt_host_speak_fn fn, void *ctx);
 void yami_dingtalk_host_set_camera_mock(yami_dt_host_camera_fn fn, void *ctx);
 void yami_dingtalk_host_set_now_ms(int64_t now_ms);
 void yami_dingtalk_host_set_cached_webhook(const char *url, int64_t saved_ms);
+bool yami_dingtalk_host_wait_all_exited(int timeout_ms);
 void yami_dingtalk_host_reset_state(void);
 #endif
 
