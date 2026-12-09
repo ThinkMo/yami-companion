@@ -588,12 +588,12 @@ static void test_boot_standalone_unconfigured_banner_and_skip_pairing(void)
     assert(g_spy.dingtalk_running == true);
     assert(g_spy.active_engine == yami_voice_engine_pipeline());
     assert(g_spy.allow_writes == true);
-    assert(strcmp(g_ctrl.banner, "配置: http://192.168.1.42") == 0);
+    assert(strcmp(g_ctrl.banner, "设定: http://192.168.1.42") == 0);
 
     /* Fallback to yami-device.local when LAN IP unavailable */
     g_spy.lan_ip[0] = '\0';
     yami_runtime_host_tick_15s(1765190400LL);
-    assert(strcmp(g_ctrl.banner, "配置: http://yami-device.local") == 0);
+    assert(strcmp(g_ctrl.banner, "设定: http://yami-device.local") == 0);
 
     /* Once llm_api_key is configured, banner clears */
     snprintf(cfg.llm_api_key, sizeof(cfg.llm_api_key), "sk-live-key");
@@ -907,7 +907,7 @@ static void test_full_standalone_banner_and_local_hardware_roundtrip(void)
     assert(yami_runtime_start(&g_ctrl, "") == ESP_OK);
     assert(yami_runtime_get_active_mode() == YAMI_ACTIVE_STANDALONE);
     assert(yami_net_is_sync_running() == false);
-    assert(strcmp(g_ctrl.banner, "配置: http://192.168.50.77") == 0);
+    assert(strcmp(g_ctrl.banner, "设定: http://192.168.50.77") == 0);
 
     const yami_voice_engine_t *eng = NULL;
     bool allow_writes = false;

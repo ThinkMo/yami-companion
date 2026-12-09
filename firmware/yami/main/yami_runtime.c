@@ -121,10 +121,10 @@ static void runtime_update_home_banner_locked(const yami_config_t *cfg)
         char ip[40] = {0};
         char banner[64] = {0};
         if (yami_net_get_lan_ip(ip, sizeof(ip)) && ip[0] != '\0') {
-            snprintf(banner, sizeof(banner), "配置: http://%s", ip);
+            snprintf(banner, sizeof(banner), "设定: http://%s", ip);
             s_banner_needs_ip = false;
         } else {
-            snprintf(banner, sizeof(banner), "配置: http://yami-device.local");
+            snprintf(banner, sizeof(banner), "设定: http://yami-device.local");
             s_banner_needs_ip = true;
         }
         app_hello_set_home_banner(s_ctrl, banner);
@@ -149,7 +149,7 @@ static void runtime_poll_hardware(void)
         char ip[40] = {0};
         if (yami_net_get_lan_ip(ip, sizeof(ip)) && ip[0] != '\0') {
             char banner[64] = {0};
-            snprintf(banner, sizeof(banner), "配置: http://%s", ip);
+            snprintf(banner, sizeof(banner), "设定: http://%s", ip);
             app_hello_set_home_banner(s_ctrl, banner);
             s_banner_needs_ip = false;
         }
