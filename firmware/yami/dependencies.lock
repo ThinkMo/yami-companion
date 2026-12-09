@@ -630,7 +630,7 @@ dependencies:
       type: service
     version: 0.20260529.0
   espressif/spi_nand_flash:
-    component_hash: 78e926c4f83ad83e26959a28d24ae160f74244a3f680472e2b4a9a7c5ae88700
+    component_hash: 7a2ac149edbf5cb2a793566a78b0d5112bc01e3bc1865b9d998dd0fdf470271f
     dependencies:
     - name: espressif/dhara
       registry_url: https://components.espressif.com
@@ -642,7 +642,7 @@ dependencies:
     source:
       registry_url: https://components.espressif.com/
       type: service
-    version: 1.5.0
+    version: 1.5.1
   espressif/tinyusb:
     component_hash: 95e10bf67a64897daadb95681c032cfbbdc77240931fc23f47709a254a3db290
     dependencies:
@@ -811,6 +811,16 @@ dependencies:
     source:
       type: idf
     version: 6.2.0
+  joltwallet/littlefs:
+    component_hash: 98b5f96bcfbbfad65630fc3c47374e1b0da438c85432f76c7f4676010247576b
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.23.4
   lvgl/lvgl:
     component_hash: 184e532558c1c45fefed631f3e235423d22582aafb4630f3e8885c35281a49ae
     dependencies: []
@@ -882,10 +892,12 @@ direct_dependencies:
 - espressif/esp-gsp
 - espressif/esp-sr
 - espressif/esp_display_present
+- espressif/mdns
 - idf
+- joltwallet/littlefs
 - lvgl/lvgl
 - mosaico_module_camera
 - mosaico_module_interact
-manifest_hash: d520055f51cf7aea05714d0fd90f4395236de3222cd8cde9bb6116de7331e27e
+manifest_hash: 0b8d7a243de39de17882965f853c6a696875ce52d2a9a5029771ba27c40c6bb7
 target: esp32s31
 version: 3.0.0

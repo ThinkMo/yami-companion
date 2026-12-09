@@ -2287,12 +2287,14 @@ static bool routine_create_locked(const cJSON *args, const cJSON *root, int64_t 
     if (json_has_int_alt(args, root, "student_slot", &explicit_slot)) {
         r->student_slot = explicit_slot;
     }
-    copy_str_safe(r->title, sizeof(r->title), title);
+    char safe_title[sizeof(r->title)];
+    copy_str_safe(safe_title, sizeof(safe_title), title);
+    copy_str_safe(r->title, sizeof(r->title), safe_title);
     const char *spoken = json_str_alt(args, root, "spoken_text");
     if (spoken && spoken[0]) {
         copy_str_safe(r->spoken_text, sizeof(r->spoken_text), spoken);
     } else {
-        snprintf(r->spoken_text, sizeof(r->spoken_text), "提醒一下：%s", r->title);
+        snprintf(r->spoken_text, sizeof(r->spoken_text), "提醒一下：%s", safe_title);
     }
     copy_str_safe(r->hhmm, sizeof(r->hhmm), hhmm);
 
@@ -2351,8 +2353,10 @@ static bool routine_schedule_reminder_locked(const cJSON *args, const cJSON *roo
     memset(r, 0, sizeof(*r));
     next_id_locked("rem", now_epoch, r->id, sizeof(r->id));
     r->student_slot = s_state->active_slot;
-    copy_str_safe(r->title, sizeof(r->title), label);
-    snprintf(r->spoken_text, sizeof(r->spoken_text), "提醒一下：%s", r->title);
+    char safe_label[sizeof(r->title)];
+    copy_str_safe(safe_label, sizeof(safe_label), label);
+    copy_str_safe(r->title, sizeof(r->title), safe_label);
+    snprintf(r->spoken_text, sizeof(r->spoken_text), "提醒一下：%s", safe_label);
     format_hhmm(target_epoch, s_state->tz_offset_min, r->hhmm, sizeof(r->hhmm));
     format_ymd(target_epoch, s_state->tz_offset_min, r->once_date, sizeof(r->once_date));
     r->days_mask = 0;
