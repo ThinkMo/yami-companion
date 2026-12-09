@@ -434,6 +434,17 @@ static void test_migration_roundtrip_and_ui_spy(void)
     assert(spy->tasks_calls > 0);
     assert(spy->pending_count == 2); /* 1 assignment + 1 active dictation */
 
+    /* Non-whitelisted dictation subject ("拼音") falls back to font-safe "语文 · 语音听写" */
+    assert(yami_local_execute_action(
+        "{\"type\":\"start_dictation\",\"title\":\"拼音练习\",\"subject\":\"拼音\",\"words\":[\"b\",\"p\"]}",
+        "voice", true, reply, sizeof(reply)));
+    yami_local_sync_to_ui(NULL);
+    assert(strcmp(spy->task_titles[0], "语文 · 语音听写") == 0);
+    assert(yami_local_execute_action(
+        "{\"type\":\"start_dictation\",\"title\":\"Unit 4 单词\",\"subject\":\"英语\",\"words\":[\"library\",\"playground\"]}",
+        "voice", true, reply, sizeof(reply)));
+    yami_local_sync_to_ui(NULL);
+
     /* Pomodoro spy check */
     assert(yami_local_execute_action(
         "{\"type\":\"start_assignment_pomodoro\",\"subject\":\"英语\",\"minutes\":20}",

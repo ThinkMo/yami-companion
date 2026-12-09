@@ -1333,13 +1333,19 @@ static bool state_from_cjson(const cJSON *root, yami_local_state_t *st, int64_t 
 
 /* ==================== UI Sync & Host Spy ==================== */
 
+static const char *safe_ui_subject(const char *subject, const char *fallback)
+{
+    if (subject &&
+        (strcmp(subject, "语文") == 0 || strcmp(subject, "数学") == 0 ||
+         strcmp(subject, "英语") == 0 || strcmp(subject, "科学") == 0)) {
+        return subject;
+    }
+    return fallback;
+}
+
 static void format_task_label(const local_assignment_t *a, char *out, size_t cap)
 {
-    const char *subj = "今日";
-    if (strcmp(a->subject, "语文") == 0 || strcmp(a->subject, "数学") == 0 ||
-        strcmp(a->subject, "英语") == 0 || strcmp(a->subject, "科学") == 0) {
-        subj = a->subject;
-    }
+    const char *subj = safe_ui_subject(a ? a->subject : NULL, "今日");
     const char *tag = "今日作业";
     if (strstr(a->content, "听写")) {
         tag = "语音听写";
@@ -1374,7 +1380,7 @@ static void snapshot_ui_locked(ui_snapshot_t *snap, int64_t now_epoch)
 
     if (strcmp(stu->dictation.status, "in_progress") == 0 && stu->dictation.word_count > 0) {
         snprintf(all_titles[total], sizeof(all_titles[0]), "%s · 语音听写",
-                 stu->dictation.subject[0] ? stu->dictation.subject : "语文");
+                 safe_ui_subject(stu->dictation.subject, "语文"));
         all_ids[total][0] = '\0';
         total++;
     }

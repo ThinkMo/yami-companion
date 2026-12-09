@@ -805,19 +805,81 @@ void app_hello_show_volume(app_hello_handle_t handle, int volume_percent)
     atomic_store(&handle->volume_dirty, 1);
 }
 
+static const char k_mode_tag_charset[] =
+    " -.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz一下专业乐亮作候元写到同后在天失子宇完宝对小怡或新时明朵束林果梓欣正步注浩涵点然番确禾稍笑糖结航茄计认试语请诺败轩选配重钟音页";
+
+static const char k_main_title_charset[] =
+    " !%()+,-./0123456789:?ABCDEFGHIJKLMNOPQRSTUVWXYZ[]abcdefghijklmnopqrstuvwxyz·…。一七三下专业中主乐九习了二云五亮今仙令任伙伴住体作你信倒候倾偶元光兜入全八六养册写出分到前加务十单去口右同后吧听和哈唤四回园固在坪基士备复大天太失奇好始子学宇守完定宝宠室家察对小尾屋巡左巩已巴币布带幻庄开当待态思怡息成我或戟扑拍按换探提摇数文新旁日时明星暖朗木本术朵朽束林果架柯梓梦棒橘欣正此步毛油法注浩涵温游点热然爬物狗独猫玩生由甲番盆盒着码确示禾科秒稍空窝端笑第等答算箱米粮糖紫纸练绑结继续编网美翅考联育背膀自航色花芽英茄草虫行观角计认设试话语说诵请诺读课象败轩输返进选道配醒里重量金钟键长闪阅阳险雨零音页项预题食饲馨默龙！（），：？";
+
+static size_t utf8_char_len(const uint8_t c)
+{
+    if (c < 0x80U) return 1U;
+    if ((c & 0xE0U) == 0xC0U) return 2U;
+    if ((c & 0xF0U) == 0xE0U) return 3U;
+    if ((c & 0xF8U) == 0xF0U) return 4U;
+    return 1U;
+}
+
+static bool ui_text_all_in_charset(const char *text, const char *charset)
+{
+    if (!text || !charset) {
+        return false;
+    }
+    const char *p = text;
+    while (*p) {
+        const size_t n = utf8_char_len((uint8_t)*p);
+        for (size_t i = 0; i < n; ++i) {
+            if (p[i] == '\0') {
+                return false;
+            }
+        }
+        bool found = false;
+        const char *q = charset;
+        while (*q) {
+            const size_t qn = utf8_char_len((uint8_t)*q);
+            bool ok_len = true;
+            for (size_t i = 0; i < qn; ++i) {
+                if (q[i] == '\0') {
+                    ok_len = false;
+                    break;
+                }
+            }
+            if (!ok_len) {
+                break;
+            }
+            if (qn == n && memcmp(p, q, n) == 0) {
+                found = true;
+                break;
+            }
+            q += qn;
+        }
+        if (!found) {
+            return false;
+        }
+        p += n;
+    }
+    return true;
+}
+
 void app_hello_set_student_names(app_hello_handle_t handle, const char *name0, const char *name1)
 {
     if (!handle) {
         return;
     }
     bool changed = false;
-    if (name0 && name0[0] && strcmp(handle->student_names[0], name0) != 0) {
-        snprintf(handle->student_names[0], sizeof(handle->student_names[0]), "%s", name0);
-        changed = true;
+    if (name0 && name0[0]) {
+        const char *safe0 = ui_text_all_in_charset(name0, k_mode_tag_charset) ? name0 : "小宝";
+        if (strcmp(handle->student_names[0], safe0) != 0) {
+            snprintf(handle->student_names[0], sizeof(handle->student_names[0]), "%s", safe0);
+            changed = true;
+        }
     }
-    if (name1 && name1[0] && strcmp(handle->student_names[1], name1) != 0) {
-        snprintf(handle->student_names[1], sizeof(handle->student_names[1]), "%s", name1);
-        changed = true;
+    if (name1 && name1[0]) {
+        const char *safe1 = ui_text_all_in_charset(name1, k_mode_tag_charset) ? name1 : "小乐";
+        if (strcmp(handle->student_names[1], safe1) != 0) {
+            snprintf(handle->student_names[1], sizeof(handle->student_names[1]), "%s", safe1);
+            changed = true;
+        }
     }
     if (changed) {
         atomic_store(&handle->names_dirty, 1);
@@ -841,7 +903,11 @@ void app_hello_set_tasks(app_hello_handle_t handle, int pending_count, int page,
     }
     int actual = 0;
     for (int i = 0; i < YAMI_TASK_PAGE_SIZE; ++i) {
-        const char *nt = (titles[i] && titles[i][0]) ? titles[i] : "";
+        const char *raw_nt = (titles[i] && titles[i][0]) ? titles[i] : "";
+        const char *nt = raw_nt;
+        if (raw_nt[0] != '\0' && !ui_text_all_in_charset(raw_nt, k_main_title_charset)) {
+            nt = strstr(raw_nt, "听写") ? "语文 · 语音听写" : "今日 · 今日作业";
+        }
         const char *na = (assignment_ids[i] && assignment_ids[i][0]) ? assignment_ids[i] : "";
         if (nt[0] != '\0') {
             actual++;
