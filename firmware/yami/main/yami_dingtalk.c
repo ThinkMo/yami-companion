@@ -35,8 +35,8 @@
 static const char *TAG = "yami_dingtalk";
 #endif
 
-#define DT_RX_STACK_BYTES          8192U
-#define DT_WORKER_STACK_BYTES      12288U
+#define DT_RX_STACK_BYTES          6144U
+#define DT_WORKER_STACK_BYTES      10240U
 #define DT_WORK_QUEUE_LEN          8U
 #define DT_WS_RX_BUF_CAP           16384U
 #define DT_FRAME_DATA_CAP          8192U

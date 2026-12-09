@@ -405,7 +405,7 @@ esp_err_t yami_runtime_start(app_hello_handle_t ctrl, const char *compile_backen
 
 #ifndef YAMI_HOST_TEST
     if (!s_task_started) {
-        if (xTaskCreatePinnedToCore(runtime_task, "yami_runtime", 10240, NULL, 3, NULL, tskNO_AFFINITY) == pdPASS) {
+        if (xTaskCreatePinnedToCore(runtime_task, "yami_runtime", 6144, NULL, 3, NULL, tskNO_AFFINITY) == pdPASS) {
             s_task_started = true;
         } else {
             ESP_LOGE(TAG, "Failed to create yami_runtime task");

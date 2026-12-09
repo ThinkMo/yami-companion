@@ -160,6 +160,10 @@ else
 fi
 
 # ESP-IDF retains settings from previous builds ahead of sdkconfig defaults.
+if [[ -f build/sdkconfig && ( "$PROJECT_DIR/sdkconfig.defaults" -nt build/sdkconfig || "$PROJECT_DIR/sdkconfig.application.defaults" -nt build/sdkconfig ) ]]; then
+  echo "==> sdkconfig defaults changed; regenerating build/sdkconfig..."
+  rm -f build/sdkconfig
+fi
 if [[ -f build/sdkconfig ]]; then
   python - <<'PY'
 import re

@@ -832,7 +832,7 @@ esp_err_t yami_net_start_sync(app_hello_handle_t controller, const char *backend
     xEventGroupClearBits(s_wifi_ev, WIFI_STOP_BIT);
     atomic_store(&s_sync_running, true);
     atomic_store(&s_sync_exited, false);
-    if (xTaskCreate(net_sync_task, "yami_net_sync", 10240, NULL, 4, NULL) != pdPASS) {
+    if (xTaskCreate(net_sync_task, "yami_net_sync", 6144, NULL, 4, NULL) != pdPASS) {
         atomic_store(&s_sync_running, false);
         atomic_store(&s_sync_exited, true);
         return ESP_ERR_NO_MEM;

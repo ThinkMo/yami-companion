@@ -1155,7 +1155,7 @@ esp_err_t yami_web_start(void)
     config.server_port = 80;
     config.max_open_sockets = 4;
     config.lru_purge_enable = true;
-    config.stack_size = 8192;
+    config.stack_size = 6144;
     config.max_uri_handlers = 8;
     config.uri_match_fn = httpd_uri_match_wildcard;
 

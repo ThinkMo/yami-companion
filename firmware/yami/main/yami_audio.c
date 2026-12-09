@@ -1527,7 +1527,7 @@ static void yami_voice_net_task(void *arg)
     }
 
     uint8_t *backup_buf = heap_caps_malloc(YAMI_MAX_RECORD_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    (void)rb_init(&s_audio.ref_rb, YAMI_REF_RB_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    (void)rb_init(&s_audio.ref_rb, YAMI_REF_RB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     (void)rb_init(&s_audio.up_rb, YAMI_UP_RB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
     /* Direct WakeNet9 single-task on Core 1 (avoids ESP32-S31 AFE internal task WDT hang) */
@@ -1552,7 +1552,7 @@ static void yami_voice_net_task(void *arg)
         if (ctx) {
             ctx->wn = wn;
             ctx->wn_data = wn_data;
-            xTaskCreatePinnedToCore(direct_wakenet_task, "yami_wn_direct", 8 * 1024, ctx, 3, NULL, 1);
+            xTaskCreatePinnedToCore(direct_wakenet_task, "yami_wn_direct", 5 * 1024, ctx, 3, NULL, 1);
         }
     }
 
@@ -1561,7 +1561,7 @@ static void yami_voice_net_task(void *arg)
         s_reminder_receipts = xQueueCreate(1, YAMI_REMINDER_ID_SIZE);
         (void)yami_nvs_load_last_played_reminder(s_last_played_reminder, sizeof(s_last_played_reminder));
         if (!s_reminder_audio || !s_reminder_receipts ||
-            xTaskCreatePinnedToCore(reminder_net_task, "yami_reminders", 6144, NULL, 2, NULL, 0) != pdPASS) {
+            xTaskCreatePinnedToCore(reminder_net_task, "yami_reminders", 4608, NULL, 2, NULL, 0) != pdPASS) {
             if (s_reminder_audio) {
                 vQueueDelete(s_reminder_audio);
                 s_reminder_audio = NULL;
@@ -1634,7 +1634,7 @@ esp_err_t yami_audio_start(app_hello_handle_t controller, const char *backend_ba
     s_camera_requests = xQueueCreate(1, sizeof(yami_camera_request_t));
     s_audio.phase = YAMI_TURN_IDLE;
     /* Core 0: Voice & vision I/O (Priority 4, decoupled from Core 1 AFE/WakeNet DSP) */
-    xTaskCreatePinnedToCore(yami_voice_net_task, "yami_voice_net", 16 * 1024, NULL, 4, NULL, 0);
+    xTaskCreatePinnedToCore(yami_voice_net_task, "yami_voice_net", 12 * 1024, NULL, 4, NULL, 0);
     return ESP_OK;
 }
 

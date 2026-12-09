@@ -186,7 +186,7 @@ void app_main(void)
         ESP_LOGW(TAG, "Module manager pre-init returned 0x%x; falling back to defaults", mgr_err);
     }
 
-    xTaskCreate(interact_poll_task, "yami_interact", 4096, NULL, 5, NULL);
+    xTaskCreate(interact_poll_task, "yami_interact", 3072, NULL, 5, NULL);
     ESP_ERROR_CHECK_WITHOUT_ABORT(yami_audio_start(application.controller, YAMI_BACKEND_URL));
     ESP_ERROR_CHECK_WITHOUT_ABORT(yami_runtime_start(application.controller, YAMI_BACKEND_URL));
     ESP_LOGI(TAG, "Yami Learning Companion ready (2-key Interaction Module + Dual-Mode Runtime + ES8311 voice loop enabled)");
