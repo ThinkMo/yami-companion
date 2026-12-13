@@ -19,6 +19,7 @@ from backend.models import (
     MethodCardUnlock,
     Student,
     SubmissionEvidence,
+    WorkBuddyCameraRequest,
 )
 
 
@@ -307,6 +308,7 @@ def run_retention_cleanup(db: Session, *, now: datetime) -> dict[str, int]:
     """
     from collections import Counter
     from backend.services.assignments import resolve_assignment_local_date
+    from backend.services.camera_tool import purge_expired_capture_previews
     from backend.services.study_calendar import family_zone
     from sqlalchemy.dialects.postgresql import insert as pg_insert
     from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -347,19 +349,27 @@ def run_retention_cleanup(db: Session, *, now: datetime) -> dict[str, int]:
                   "completed": DailyHomeworkArchive.completed + add.excluded.completed},
         ))
     expired_ev = db.execute(delete(LearningEvent).where(LearningEvent.expires_at <= now)).rowcount or 0
+    db.execute(delete(WorkBuddyCameraRequest).where(WorkBuddyCameraRequest.expires_at <= now))
     db.commit()
+    expired_previews = purge_expired_capture_previews(now=now)
     return {
         "expired_assignments": len(expired),
         "expired_learning_events": expired_ev,
-        "purged_photos": expired_photos,
+        "purged_photos": (expired_photos or 0) + expired_previews,
     }
 
 
 def revoke_camera_consent_and_purge_photos(db: Session, *, family_id: str, student_id: str) -> int:
+    from backend.services.camera_tool import purge_capture_previews
+
     student = db.get(Student, student_id)
     if student is None or student.family_id != family_id:
         raise PermissionError("student_outside_family")
-    db.execute(update(Student).where(Student.id == student_id).values(camera_consent=False))
+    db.execute(
+        update(Student)
+        .where(Student.id == student_id, Student.family_id == family_id)
+        .values(camera_consent=False)
+    )
     rows = list(
         db.scalars(
             select(SubmissionEvidence).where(
@@ -372,8 +382,16 @@ def revoke_camera_consent_and_purge_photos(db: Session, *, family_id: str, stude
         r.photo_data = None
         r.photo_object_key = None
         r.photo_expires_at = None
-    db.commit()
-    return len(rows)
+    db.execute(delete(WorkBuddyCameraRequest).where(
+        WorkBuddyCameraRequest.family_id == family_id,
+        WorkBuddyCameraRequest.student_id == student_id,
+    ))
+    try:
+        purged_previews = purge_capture_previews(family_id=family_id, student_id=student_id)
+    finally:
+        # Consent stays revoked even if deleting a local preview fails.
+        db.commit()
+    return len(rows) + purged_previews
 
 
 def delete_growth_record_and_revoke_cards(db: Session, *, family_id: str, student_id: str, growth_id: str) -> int:

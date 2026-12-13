@@ -40,7 +40,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": "List all students in the configured Yami family.",
         "inputSchema": {
             "type": "object",
-            "properties": {"family_id": {"type": "string", "description": "Optional family ID (defaults to YAMI_FAMILY_ID)"}},
+            "properties": {"family_id": {"type": "string", "description": "Family ID. Defaults to the configured family or the only initialized family."}},
         },
     },
     {
@@ -198,27 +198,43 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _resolve_family(db: Session, family_id: Optional[str]) -> Family:
+    if family_id is not None:
+        family = db.get(Family, family_id.strip())
+        if family is None:
+            raise ValueError("family_not_found")
+        return family
+
+    family = db.get(Family, settings.family_id.strip())
+    if family is not None:
+        return family
+
+    families = db.scalars(select(Family).limit(2)).all()
+    if not families:
+        raise ValueError("no_family_initialized")
+    if len(families) > 1:
+        raise ValueError("family_id_required")
+    return families[0]
+
+
 def _resolve_family_and_student(
     db: Session,
     family_id: Optional[str],
     student_id: Optional[str],
 ) -> tuple[str, Student]:
-    fid = (family_id or settings.family_id or "fam_a").strip()
-    fam = db.get(Family, fid)
-    if fam is None:
-        fam = db.scalar(select(Family).order_by(Family.created_at.asc()))
-        if fam is None:
-            raise ValueError("no_family_initialized")
-        fid = fam.id
-    if student_id:
+    fid = _resolve_family(db, family_id).id
+    if student_id is not None:
         stu = db.get(Student, student_id)
         if stu is None or stu.family_id != fid:
             raise ValueError("student_not_found_in_family")
         return fid, stu
-    stu = db.scalar(select(Student).where(Student.family_id == fid).order_by(Student.created_at.asc()))
-    if stu is None:
+
+    students = db.scalars(select(Student).where(Student.family_id == fid).limit(2)).all()
+    if not students:
         raise ValueError("no_student_in_family")
-    return fid, stu
+    if len(students) > 1:
+        raise ValueError("student_id_required")
+    return fid, students[0]
 
 
 def dispatch_tool_call(db: Session, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -226,10 +242,7 @@ def dispatch_tool_call(db: Session, name: str, arguments: dict[str, Any]) -> dic
         return get_capabilities()
 
     if name == "yami_list_students":
-        fid = (arguments.get("family_id") or settings.family_id or "fam_a").strip()
-        fam = db.get(Family, fid) or db.scalar(select(Family).order_by(Family.created_at.asc()))
-        if fam is None:
-            return {"family_id": fid, "students": []}
+        fam = _resolve_family(db, arguments.get("family_id"))
         rows = list(db.scalars(select(Student).where(Student.family_id == fam.id).order_by(Student.created_at.asc())))
         return {
             "family_id": fam.id,
@@ -376,29 +389,37 @@ def dispatch_tool_call(db: Session, name: str, arguments: dict[str, Any]) -> dic
         )
 
     if name == "yami_capture_device_photo":
-        from backend.services.camera_tool import capture_device_photo, save_temp_capture_file
+        from backend.services.camera_tool import capture_workbuddy_photo, save_temp_capture_file
 
         fid, stu = _resolve_family_and_student(db, arguments.get("family_id"), arguments.get("student_id"))
         purpose = str(arguments.get("purpose") or "desk_check").strip()
         if purpose not in ("question", "desk_check", "submission", "raw"):
             purpose = "desk_check"
         timeout_sec = float(arguments.get("timeout_seconds") or 10.0)
-        cap = capture_device_photo(
+        cap = capture_workbuddy_photo(
             db,
             family_id=fid,
             student_id=stu.id,
             purpose=purpose,  # type: ignore[arg-type]
             timeout_seconds=timeout_sec,
         )
-        if not cap.ok:
+        img_path = None
+        if cap.ok:
+            img_path = save_temp_capture_file(
+                db,
+                family_id=fid,
+                student_id=stu.id,
+                image_bytes=cap.image_bytes,
+                mime_type=cap.mime_type,
+            )
+        if img_path is None:
             return {
                 "captured": False,
                 "req_id": cap.req_id,
                 "student_id": stu.id,
                 "student_name": stu.name,
-                "error": cap.error,
+                "error": "camera_consent_required" if cap.ok else cap.error,
             }
-        img_path = save_temp_capture_file(cap.req_id, cap.image_bytes, cap.mime_type)
         return {
             "captured": True,
             "req_id": cap.req_id,
@@ -412,7 +433,7 @@ def dispatch_tool_call(db: Session, name: str, arguments: dict[str, Any]) -> dic
         }
 
     if name == "yami_export_family_bundle":
-        fid, _ = _resolve_family_and_student(db, arguments.get("family_id"), None)
+        fid = _resolve_family(db, arguments.get("family_id")).id
         return export_family_bundle(
             db,
             fid,

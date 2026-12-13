@@ -220,6 +220,22 @@ def test_bidirectional_family_migration_export_import_and_idempotency(client, db
     assert imp2.json()["counts"]["assignments"] == 0
     assert imp2.json()["counts"]["learner_memories"] == 0
 
+    # Emulate a target that imported the assignment before stable IDs existed.
+    from backend.services.migration import _scoped_id
+    dst_asg = db_session.scalar(select(Assignment).where(Assignment.family_id == dst_fid))
+    dst_asg.id = _scoped_id("asg", dst_fid, bundle["bundle_id"], "asg_src_1")
+    dst_asg.source_message_id = f"mig_{dst_asg.id}"
+    db_session.commit()
+
+    # A new export of the same source creates a new bundle, not new records.
+    newer_bundle = client.get("/v1/guardian/family/export", headers=src_headers).json()
+    assert newer_bundle["bundle_id"] != bundle["bundle_id"]
+    imp3 = client.post("/v1/guardian/family/import", headers=dst_headers, json=newer_bundle)
+    assert imp3.status_code == 200
+    assert imp3.json()["counts"]["assignments"] == 0
+    assert imp3.json()["counts"]["learner_memories"] == 0
+    assert imp3.json()["counts"]["growth_records"] == 0
+
     # Verify target pet, archive, and MemoryOutbox for Graphiti rebuild
     dst_pet = db_session.scalar(select(PetProfile).where(PetProfile.family_id == dst_fid))
     assert dst_pet is not None and dst_pet.breed == "sakura_fox" and dst_pet.coins == 160
@@ -230,6 +246,7 @@ def test_bidirectional_family_migration_export_import_and_idempotency(client, db
 
 def test_guardian_web_has_no_overseas_cdn_dependencies(client):
     import re
+    from pathlib import Path
 
     html = client.get("/guardian").text
     assert "fonts.googleapis.com" not in html
@@ -237,7 +254,9 @@ def test_guardian_web_has_no_overseas_cdn_dependencies(client):
     assert "unpkg.com" not in html
     assets = re.findall(r'/guardian/assets/[^"\']+', html)
     assert len(assets) >= 2
-    bundle_text = html + "\n".join(client.get(a).text for a in assets)
+    assets_dir = Path(__file__).resolve().parents[2] / "apps/guardian/dist/assets"
+    asset_paths = set(assets) | {f"/guardian/assets/{path.name}" for path in assets_dir.glob("*.js")}
+    bundle_text = html + "\n".join(client.get(path).raise_for_status().text for path in sorted(asset_paths))
     assert "fonts.googleapis.com" not in bundle_text
     assert "esm.run" not in bundle_text
     assert "unpkg.com" not in bundle_text

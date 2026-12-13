@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import re
 from typing import Literal, Optional
 import uuid
@@ -10,6 +10,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from backend.models import DictationSession, DictationWord, LearningEvent, ReviewItem, Student, StudentSkillConfig
+from backend.services.study_calendar import family_zone, local_day
 
 
 def utcnow() -> datetime:
@@ -426,7 +427,9 @@ def start_dictation_from_request(
     # 3. Existing saved dictation session (e.g. parent sent custom words via DingTalk earlier)
     existing = _find_existing_dictation_session(db, student_id=student_id, utterance=utterance)
     if existing is not None:
-        if existing.status != "in_progress":
+        zone = family_zone(db, family_id)
+        today = local_day(utcnow(), zone)
+        if existing.status != "in_progress" or local_day(existing.created_at, zone) != today:
             existing = create_dictation_session(
                 db, family_id=family_id, student_id=student_id, subject=existing.subject,
                 source=source, title=existing.title, words=[(w.word, w.hint_or_meaning) for w in existing.words],
@@ -450,14 +453,51 @@ def start_dictation_from_request(
     )
 
 
-def get_active_dictation(db: Session, *, student_id: str) -> Optional[DictationSession]:
-    return db.scalar(
+def get_active_dictation(
+    db: Session,
+    *,
+    student_id: str,
+    family_id: Optional[str] = None,
+    now: Optional[datetime] = None,
+    target_day: Optional[date] = None,
+    tz_offset_min: Optional[int] = None,
+) -> Optional[DictationSession]:
+    sess = db.scalar(
         select(DictationSession)
         .where(
             DictationSession.student_id == student_id,
             DictationSession.status == "in_progress",
         )
         .order_by(DictationSession.created_at.desc())
+    )
+    if sess is None:
+        return None
+    zone = family_zone(db, family_id or sess.family_id, tz_offset_min)
+    day = target_day or local_day(now or utcnow(), zone)
+    if local_day(sess.created_at, zone) != day:
+        return None
+    return sess
+
+
+def get_pending_dictation(
+    db: Session,
+    *,
+    student_id: str,
+    family_id: Optional[str] = None,
+    now: Optional[datetime] = None,
+    target_day: Optional[date] = None,
+    tz_offset_min: Optional[int] = None,
+) -> Optional[DictationSession]:
+    """Return the active dictation shown in the student's pending tasks."""
+    if not skill_enabled(db, student_id, "voice-dictation"):
+        return None
+    return get_active_dictation(
+        db,
+        student_id=student_id,
+        family_id=family_id,
+        now=now,
+        target_day=target_day,
+        tz_offset_min=tz_offset_min,
     )
 
 

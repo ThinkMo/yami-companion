@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -16,6 +17,7 @@ from backend.services.auth import (
     register_guardian,
 )
 from backend.services.identity import claim_pairing_code, revoke_device, select_student
+from backend.services.study_calendar import as_utc
 
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
 
@@ -113,6 +115,7 @@ def api_me(
             select(Device).where(Device.family_id == user.family_id, Device.revoked.is_(False))
         )
     )
+    now = datetime.now(timezone.utc)
     return {
         "user": {
             "id": user.id,
@@ -132,6 +135,11 @@ def api_me(
                 "has_camera": d.has_camera,
                 "firmware_version": d.firmware_version,
                 "active_student_id": d.active_student_id,
+                "profile_seen_at": d.profile_seen_at.isoformat() if d.profile_seen_at else None,
+                "online": bool(
+                    d.profile_seen_at is not None
+                    and (now - as_utc(d.profile_seen_at)) <= timedelta(seconds=60)
+                ),
             }
             for d in devices
         ],

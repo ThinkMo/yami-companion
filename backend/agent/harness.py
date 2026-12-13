@@ -50,7 +50,7 @@ STATIC_COMPANION_RULES = (
     "2. 涉及今日作业、教材听写、学习记忆时，必须优先调用对应工具获取真实数据，禁止编造。\n"
     "3. 听写过程中只能报词语和语境提示，绝不拼写拆字；遇到数学题只给最小启发线索，绝不直接说出最终答案。\n"
     "4. 严格隔离不同学生的身份与记忆：只使用当前学生档案与历史对话；如果孩子要求切换学生、换人或报出家里另一个孩子的名字，立即调用 switch_student 工具。\n"
-    "5. 充分信任孩子：孩子说某科作业写完了就直接调用 mark_assignment_completed 标记完成并鼓励，不要要求孩子拍照留证；若孩子想开始做某科作业并设定计时（如“数学定个25分钟番茄钟”），调用 start_assignment_pomodoro。"
+    "5. 孩子明确说某科作业写完了就调用 mark_assignment_completed，并给予鼓励。孩子要求专注计时时调用 start_assignment_pomodoro。工具返回 started=false 时说明设备暂无法启动，并建议用桌宠按键。"
 )
 
 
@@ -601,8 +601,13 @@ class YamiAgentHarness:
                     .where(Device.family_id == family_id, Device.revoked.is_(False))
                     .order_by(Device.updated_at.desc())
                 )
-            hw_uid = dev.hardware_uid if dev is not None else "mosaico-yami-s31"
-            seq = queue_desk_check(db, hw_uid)
+            if dev is None:
+                return {
+                    "allowed": False,
+                    "error": "no_bound_device",
+                    "message": "当前家庭还没有绑定 Mosaico 设备，请先在家长端「设置 → 设备与钉钉」完成绑定。",
+                }
+            seq = queue_desk_check(db, dev.hardware_uid)
             latest = get_latest_desk_check(db, student_id)
             return {
                 "allowed": True,
@@ -716,19 +721,19 @@ class YamiAgentHarness:
             today = get_student_assignments(
                 db, family_id=family_id, student_id=student_id, subject=subject or None, today_only=True
             )
-            target = next((a for a in today.assignments if not a.completed), next(iter(today.assignments), None))
+            target = next((a for a in today.assignments if not a.completed), None)
             title = f"{target.subject} · {(target.content or '')[:14]}" if target else (f"{subject} · 专注番茄钟" if subject else "专注番茄钟")
             asg_id = target.id if target else ""
-            dev = None
-            active_dev_id = db.info.get("active_device_id")
-            if active_dev_id:
-                dev = db.get(Device, active_dev_id)
-            if dev is None:
-                dev = db.scalar(select(Device).where(Device.family_id == family_id).limit(1))
-            pushed = False
-            if dev is not None and dev.hardware_uid:
-                from backend.services.camera_tool import camera_broker
+            from backend.services.camera_tool import camera_broker, resolve_device_for_student
 
+            dev = resolve_device_for_student(db, family_id, student_id)
+            active_student = dev.active_student_id if dev else None
+            if dev is not None and active_student is None:
+                active_student = db.scalar(select(Student.id).where(
+                    Student.family_id == family_id,
+                ).order_by(Student.id).limit(1))
+            pushed = False
+            if dev is not None and active_student == student_id and dev.hardware_uid:
                 pushed = camera_broker.push_device_command(
                     dev.hardware_uid,
                     {
@@ -739,7 +744,7 @@ class YamiAgentHarness:
                     },
                 )
             return {
-                "started": True,
+                "started": pushed,
                 "assignment_id": asg_id,
                 "subject": target.subject if target else (subject or "专注"),
                 "title": title,

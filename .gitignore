@@ -12,15 +12,15 @@ design-system/
 docs/superpowers/
 docs/yami/
 docs/ROADMAP_*.md
-firmware/
+/firmware/*
+!/firmware/yami/
 .venv/
 node_modules/
 *.db
 .pytest_cache/
-firmware/esp-mosaico-vibe/projects/*/build/
-firmware/esp-mosaico-vibe/projects/*/.gateway/
-firmware/esp-mosaico-vibe/projects/*/.codex-runs/
-firmware/esp-mosaico-vibe/projects/*/managed_components/
+/firmware/yami/build/
+/firmware/yami/managed_components/
+/firmware/yami/sdkconfig
 
 # Guardian Web Node dependencies (prebuilt dist/ is committed for zero-Node end users)
 apps/guardian-web/node_modules/

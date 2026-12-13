@@ -92,7 +92,8 @@ def test_scheduled_routine_fires_dingtalk_and_mosaico_once_per_day(client, db_se
     # Tuesday 2026-12-01 17:12 CST = 09:12 UTC -> inside [17:10, 17:25] fire window
     tue_1712 = datetime(2026, 12, 1, 9, 12, tzinfo=timezone.utc)
     r1 = evaluate_due_routines(db_session, now=tue_1712)
-    assert r1["fired"] == 1 and r1["dingtalk_sent"] == 1 and r1["mosaico_sent"] == 1
+    assert r1["fired"] == 1 and r1["dingtalk_sent"] == 0 and r1["mosaico_sent"] == 0
+    assert r1["mosaico_queued"] == 1
 
     # Calling again 2 minutes later MUST NOT double-fire
     r2 = evaluate_due_routines(db_session, now=datetime(2026, 12, 1, 9, 14, tzinfo=timezone.utc))
@@ -103,9 +104,13 @@ def test_scheduled_routine_fires_dingtalk_and_mosaico_once_per_day(client, db_se
     rems = list(db_session.scalars(select(Reminder).where(Reminder.family_id == fid, Reminder.student_id == sid)))
     assert any("接元宝放学" in n.summary for n in notifs)
     assert any("接元宝放学" in r.anchor_label for r in rems)
+    assert notifs[0].status == "no_webhook"
+    assert rems[0].status == "candidate"
 
-    # Delete routine works cleanly
+    # Removing the routine cancels any queued announcement.
     assert client.delete(f"/v1/guardian/routines/{rid}", headers=headers).status_code == 200
+    db_session.refresh(rems[0])
+    assert rems[0].status == "cancelled"
 
 
 def test_unit_exam_photo_updates_growth_mastery_and_queues_weak_point_reviews(client, db_session):

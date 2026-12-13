@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import literal, select, update
 from sqlalchemy.orm import Session
 
 from backend.models import (
@@ -43,8 +43,8 @@ def _parse_dt(val: Optional[str], fallback: datetime) -> datetime:
         return fallback
 
 
-def _scoped_id(prefix: str, family_id: str, bundle_id: str, old_id: str) -> str:
-    digest = uuid.uuid5(uuid.NAMESPACE_URL, f"{family_id}:{bundle_id}:{prefix}:{old_id}").hex[:16]
+def _scoped_id(prefix: str, family_id: str, source_scope: str, old_id: str) -> str:
+    digest = uuid.uuid5(uuid.NAMESPACE_URL, f"{family_id}:{source_scope}:{prefix}:{old_id}").hex[:16]
     return f"{prefix}_{digest}"
 
 
@@ -274,9 +274,12 @@ def import_family_bundle(
     if not bundle_id:
         raise ValueError("missing_bundle_id")
 
-    fam = db.get(Family, target_family_id)
-    if fam is None:
+    # Serialize imports to the same household before testing which rows exist.
+    # A write lock also covers SQLite, where SELECT FOR UPDATE is unavailable.
+    locked = db.execute(update(Family).where(Family.id == target_family_id).values(timezone=Family.timezone))
+    if not locked.rowcount:
         raise ValueError("target_family_not_found")
+    fam = db.get(Family, target_family_id)
 
     now = datetime.now(timezone.utc)
     fam_meta = bundle.get("family") or {}
@@ -292,6 +295,18 @@ def import_family_bundle(
         for s in db.scalars(select(Student).where(Student.family_id == target_family_id))
     }
     student_map: dict[str, str] = {}
+    seen_ids: set[str] = set()
+
+    def new_record_id(model, prefix: str, item: dict[str, Any]) -> Optional[str]:
+        source_id = str(item.get("id") or "")
+        source_student = str(item.get("student_id") or "")
+        record_id = _scoped_id(prefix, target_family_id, f"student:{source_student}", source_id)
+        legacy_id = _scoped_id(prefix, target_family_id, bundle_id, source_id)
+        if record_id in seen_ids or db.get(model, record_id) is not None or db.get(model, legacy_id) is not None:
+            return None
+        seen_ids.add(record_id)
+        return record_id
+
     counts = {
         "students": 0,
         "pets": 0,
@@ -307,28 +322,30 @@ def import_family_bundle(
 
     for item in bundle.get("students") or []:
         old_sid = str(item.get("id") or "")
+        if not old_sid or old_sid in student_map:
+            continue
         name = str(item.get("name") or "小禾").strip()
-        matched = existing_students.get(name)
+        new_sid = _scoped_id("stu", target_family_id, "student", old_sid or name)
+        legacy_sid = _scoped_id("stu", target_family_id, bundle_id, old_sid or name)
+        matched = db.get(Student, new_sid) or db.get(Student, legacy_sid) or existing_students.get(name)
         if matched is not None:
             matched.grade = int(item.get("grade") or matched.grade)
             matched.textbook_version = str(item.get("textbook_version") or matched.textbook_version)
             student_map[old_sid] = matched.id
             continue
-        new_sid = _scoped_id("stu", target_family_id, bundle_id, old_sid or name)
-        if db.get(Student, new_sid) is None:
-            db.add(
-                Student(
-                    id=new_sid,
-                    family_id=target_family_id,
-                    name=name,
-                    grade=max(1, min(9, int(item.get("grade") or 4))),
-                    textbook_version=str(item.get("textbook_version") or "人教版"),
-                    graphiti_group_id=f"grp_{uuid.uuid5(uuid.NAMESPACE_URL, new_sid).hex[:12]}",
-                    camera_consent=bool(item.get("camera_consent", False)),
-                    voiceprint_consent=bool(item.get("voiceprint_consent", False)),
-                )
+        db.add(
+            Student(
+                id=new_sid,
+                family_id=target_family_id,
+                name=name,
+                grade=max(1, min(9, int(item.get("grade") or 4))),
+                textbook_version=str(item.get("textbook_version") or "人教版"),
+                graphiti_group_id=f"grp_{uuid.uuid5(uuid.NAMESPACE_URL, new_sid).hex[:12]}",
+                camera_consent=bool(item.get("camera_consent", False)),
+                voiceprint_consent=bool(item.get("voiceprint_consent", False)),
             )
-            counts["students"] += 1
+        )
+        counts["students"] += 1
         student_map[old_sid] = new_sid
 
     for p in bundle.get("pets") or []:
@@ -368,20 +385,52 @@ def import_family_bundle(
         new_sid = student_map.get(str(a.get("student_id") or ""))
         if not new_sid:
             continue
-        new_aid = _scoped_id("asg", target_family_id, bundle_id, str(a.get("id") or ""))
-        if db.get(Assignment, new_aid) is not None:
+        new_aid = new_record_id(Assignment, "asg", a)
+        if new_aid is None:
+            continue
+        source_conversation = str(a.get("source_conversation_id") or "migration_bundle")
+        sender = str(a.get("sender_id") or "migration")
+        subject = str(a.get("subject") or "数学")
+        content = str(a.get("content") or "")
+        published_at = _parse_dt(a.get("published_at"), now)
+        migration_source = f"mig_origin_{new_aid}"
+        legacy = db.scalar(select(Assignment).where(
+            Assignment.family_id == target_family_id,
+            Assignment.student_id == new_sid,
+            Assignment.source_conversation_id == source_conversation,
+            Assignment.source_message_id == migration_source,
+        ))
+        if legacy is not None:
+            continue
+        # Older imports discarded the original assignment ID. Adopt an existing
+        # imported row only when its source and original task fields match.
+        legacy_matches = db.scalars(select(Assignment).where(
+            Assignment.family_id == target_family_id,
+            Assignment.student_id == new_sid,
+            Assignment.source_conversation_id == source_conversation,
+            Assignment.source_message_id == literal("mig_") + Assignment.id,
+            Assignment.sender_id == sender,
+            Assignment.published_at == published_at,
+            Assignment.subject == subject,
+            Assignment.content == content,
+            Assignment.page_ref == a.get("page_ref"),
+            Assignment.item_range == a.get("item_range"),
+        ).limit(2)).all()
+        if len(legacy_matches) == 1:
+            legacy_matches[0].source_message_id = migration_source
+            db.flush()
             continue
         db.add(
             Assignment(
                 id=new_aid,
                 family_id=target_family_id,
                 student_id=new_sid,
-                source_conversation_id=str(a.get("source_conversation_id") or "migration_bundle"),
-                source_message_id=f"mig_{new_aid}",
-                sender_id=str(a.get("sender_id") or "migration"),
+                source_conversation_id=source_conversation,
+                source_message_id=migration_source,
+                sender_id=sender,
                 sender_name=str(a.get("sender_name") or ""),
-                subject=str(a.get("subject") or "数学"),
-                content=str(a.get("content") or ""),
+                subject=subject,
+                content=content,
                 page_ref=a.get("page_ref"),
                 item_range=a.get("item_range"),
                 submission_mode=str(a.get("submission_mode") or "paper_next_day"),
@@ -389,7 +438,7 @@ def import_family_bundle(
                 completion_rewarded=bool(a.get("completion_rewarded", False)),
                 needs_parent_confirm=bool(a.get("needs_parent_confirm", False)),
                 unclear_reason=a.get("unclear_reason"),
-                published_at=_parse_dt(a.get("published_at"), now),
+                published_at=published_at,
                 due_at=_parse_dt(a.get("due_at"), now) if a.get("due_at") else None,
                 expires_at=_parse_dt(a.get("expires_at"), now),
             )
@@ -417,8 +466,8 @@ def import_family_bundle(
         new_sid = student_map.get(str(g.get("student_id") or ""))
         if not new_sid:
             continue
-        new_gid = _scoped_id("gr", target_family_id, bundle_id, str(g.get("id") or ""))
-        if db.get(GrowthRecord, new_gid) is not None:
+        new_gid = new_record_id(GrowthRecord, "gr", g)
+        if new_gid is None:
             continue
         db.add(
             GrowthRecord(
@@ -439,8 +488,8 @@ def import_family_bundle(
         new_sid = student_map.get(str(t.get("student_id") or ""))
         if not new_sid:
             continue
-        new_tid = _scoped_id("tsk", target_family_id, bundle_id, str(t.get("id") or ""))
-        if db.get(CustomTask, new_tid) is not None:
+        new_tid = new_record_id(CustomTask, "tsk", t)
+        if new_tid is None:
             continue
         db.add(
             CustomTask(
@@ -460,8 +509,8 @@ def import_family_bundle(
         new_sid = student_map.get(str(r.get("student_id") or ""))
         if not new_sid:
             continue
-        new_rid = _scoped_id("rev", target_family_id, bundle_id, str(r.get("id") or ""))
-        if db.get(ReviewItem, new_rid) is not None:
+        new_rid = new_record_id(ReviewItem, "rev", r)
+        if new_rid is None:
             continue
         db.add(
             ReviewItem(
@@ -481,8 +530,8 @@ def import_family_bundle(
         new_sid = student_map.get(str(m.get("student_id") or ""))
         if not new_sid:
             continue
-        new_mid = _scoped_id("mem", target_family_id, bundle_id, str(m.get("id") or ""))
-        if db.get(LearnerMemory, new_mid) is not None:
+        new_mid = new_record_id(LearnerMemory, "mem", m)
+        if new_mid is None:
             continue
         db.add(
             LearnerMemory(
@@ -533,8 +582,8 @@ def import_family_bundle(
         new_sid = student_map.get(str(c.get("student_id") or ""))
         if not new_sid:
             continue
-        new_cid = _scoped_id("cnv", target_family_id, bundle_id, str(c.get("id") or ""))
-        if db.get(ConversationTurn, new_cid) is not None:
+        new_cid = new_record_id(ConversationTurn, "cnv", c)
+        if new_cid is None:
             continue
         db.add(
             ConversationTurn(

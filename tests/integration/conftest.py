@@ -11,6 +11,13 @@ from backend.db import Base, get_db
 from backend.models import Family, Student
 
 
+@pytest.fixture(autouse=True)
+def isolate_camera_previews(tmp_path, monkeypatch):
+    from backend.services import camera_tool
+
+    monkeypatch.setattr(camera_tool, "CAPTURE_PREVIEW_ROOT", tmp_path / "camera_previews")
+
+
 @pytest.fixture()
 def db_session():
     engine = create_engine(

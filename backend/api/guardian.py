@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 import uuid
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
@@ -14,6 +14,7 @@ from backend.learning.dictation import (
     complete_dictation_self_check,
     create_dictation_session,
     dictation_action,
+    get_pending_dictation,
     start_dictation_from_request,
 )
 from backend.agent.skill_loader import SkillRegistry
@@ -46,6 +47,7 @@ from backend.services.study_calendar import as_utc, current_streak, family_zone,
 from backend.services.assignments import get_student_assignments, resolve_assignment_local_date, set_assignment_completed
 from backend.services.auth import get_current_family_id
 from backend.services.dingtalk_sync import ingest_dingtalk_batch
+from backend.services.task_ingestion import upsert_learning_task
 from backend.services.textbook_catalog import (
     get_catalog_options,
     parse_subject_textbooks,
@@ -123,9 +125,9 @@ class FamilyWebhookPatch(BaseModel):
 
 
 class ManualAssignmentCreate(BaseModel):
-    subject: Literal["语文", "数学", "英语", "科学"]
-    content: str = Field(..., min_length=2)
-    page_ref: Optional[str] = None
+    subject: Literal["语文", "数学", "英语", "科学", "其他"]
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2)]
+    page_ref: Optional[str] = Field(default=None, max_length=64)
     submission_mode: Literal["none", "paper_next_day", "dingtalk_online", "photo_upload", "unknown"] = "paper_next_day"
 
 
@@ -352,6 +354,19 @@ def guardian_today(
         view_date=view_day,
     )
 
+    pending_dict = (
+        get_pending_dictation(
+            db,
+            student_id=student_id,
+            family_id=x_family_id,
+            now=now_utc,
+            target_day=today_local,
+            tz_offset_min=tz_offset_min,
+        )
+        if is_today
+        else None
+    )
+
     return {
         "student_id": data.student_id,
         "student_name": data.student_name,
@@ -368,6 +383,17 @@ def guardian_today(
         "needs_action": needs_action,
         "assignments": today_asgs,
         "past_assignments": past_asgs,
+        "pending_dictation": {
+            "session_id": pending_dict.id,
+            "subject": pending_dict.subject,
+            "title": pending_dict.title,
+            "status": pending_dict.status,
+            "word_count": len(pending_dict.words),
+            "current_index": pending_dict.current_index,
+            "delivered_at": pending_dict.delivered_at,
+            "received_at": pending_dict.received_at,
+            "created_at": pending_dict.created_at,
+        } if pending_dict is not None else None,
         "timetable": timetable_ctx,
         "stages": {
             "review": review_items,
@@ -871,6 +897,8 @@ def guardian_simulate_pet_time(
     x_family_id: str = Depends(get_current_family_id),
     db: Session = Depends(get_db),
 ):
+    if not settings.demo_mode:
+        raise HTTPException(status_code=404, detail="demo_disabled")
     try:
         return simulate_pet_unattended_days(
             db, family_id=x_family_id, student_id=student_id, days=payload.days
@@ -948,29 +976,19 @@ def guardian_add_manual_assignment(
     student = db.get(Student, student_id)
     if student is None or student.family_id != x_family_id:
         raise HTTPException(status_code=403, detail="student_outside_family")
-    import uuid
-    from datetime import date, datetime, timedelta, timezone
-
-    now = datetime.now(timezone.utc)
-    asg = Assignment(
-        id=f"asg_man_{uuid.uuid4().hex[:10]}",
+    asg, _ = upsert_learning_task(
+        db,
         family_id=x_family_id,
         student_id=student_id,
         source_conversation_id="guardian_manual",
-        source_message_id=f"manual_{uuid.uuid4().hex[:10]}",
         sender_id="guardian",
         sender_name="家长手动录入",
         subject=payload.subject,
-        content=payload.content.strip(),
-        page_ref=(payload.page_ref or "").strip() or None,
+        content=payload.content,
+        page_ref=payload.page_ref,
         submission_mode=payload.submission_mode,
-        published_at=now,
-        expires_at=now + timedelta(days=7),
-        completed=False,
+        infer_due_at=False,
     )
-    db.add(asg)
-    db.commit()
-    db.refresh(asg)
     return {"id": asg.id, "subject": asg.subject, "content": asg.content, "page_ref": asg.page_ref}
 
 
@@ -1117,7 +1135,7 @@ def guardian_test_webhook(
         family_id=x_family_id,
         event_key=f"test_alert_{uuid.uuid4().hex[:10]}",
         kind="needs_parent_submit",
-        summary="芽米家长端测试提醒：家庭专属钉钉群 Webhook 通道已连通。",
+        summary="芽米家长端测试提醒：家庭钉钉群 Webhook 通道测试。",
     )
     return {"id": notif.id, "status": notif.status, "summary": notif.summary}
 
@@ -1325,6 +1343,15 @@ def api_dictation_self_check(payload: DictationCheckIn, session: DictationSessio
         "session_id": sess.id, "status": sess.status,
         "queued_review_words": [f"dictation_word:{w.word}" for w in sess.words if w.self_check_correct is False],
     }
+
+
+@router.delete("/dictation/{session_id}")
+def api_cancel_dictation(session: DictationSession = Depends(owned_dictation), db: Session = Depends(get_db)):
+    if session.status == "completed":
+        raise HTTPException(409, "dictation_already_completed")
+    session.status = "cancelled"
+    db.commit()
+    return {"session_id": session.id, "status": session.status}
 
 
 @router.post("/students/{student_id}/assignments/{assignment_id}/confirm-submission")

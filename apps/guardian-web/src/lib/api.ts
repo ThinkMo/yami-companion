@@ -136,7 +136,11 @@ export interface AssignmentItem {
   subject: string;
   content: string;
   page_ref?: string | null;
+  item_range?: string | null;
   completed: boolean;
+  needs_parent_confirm?: boolean;
+  unclear_reason?: string | null;
+  submission_status?: string;
   due_at?: string | null;
   published_at?: string | null;
   assignment_date?: string | null;
@@ -169,6 +173,18 @@ export interface PetSummary {
   is_runaway?: boolean;
 }
 
+export interface PendingDictationItem {
+  session_id: string;
+  subject: string;
+  title: string;
+  status: string;
+  word_count: number;
+  current_index?: number;
+  delivered_at?: string | null;
+  received_at?: string | null;
+  created_at?: string | null;
+}
+
 export interface TodayResponse {
   student_id: string;
   student_name: string;
@@ -178,6 +194,7 @@ export interface TodayResponse {
   assignments: AssignmentItem[];
   needs_action: AssignmentItem[];
   day_notices?: AssignmentItem[];
+  pending_dictation?: PendingDictationItem | null;
   timetable?: {
     has_timetable?: boolean;
     today_weekday?: number;

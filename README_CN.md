@@ -57,6 +57,8 @@ git clone https://github.com/ThinkMo/yami-companion.git && cd yami-companion && 
 
 > 1 分钟内启动并在浏览器打开 **http://127.0.0.1:8000/guardian**。
 > **WorkBuddy + 腾讯云免费试用（推荐新用户）**：在 WorkBuddy 中打开本仓库并说「帮我按 `skills/yami-tencent-setup/SKILL.md` 配置腾讯云免费额度并启动芽米」，即可引导领取混元百万免费 Token + 免费 ASR/TTS，并自动执行 `python yami.py workbuddy` 挂载 12 个 MCP 工具。
+
+WorkBuddy 在多孩子家庭录入或查看档案前，先用 `yami_list_students` 查名册，再传入选中的 `student_id`。设备抓拍需要更新到支持 `camera_request_id` 的 S31 固件，并将设备切换到目标孩子。家长端撤回该孩子的摄像头授权时，会清除同一安装目录下 `.yami_run/camera_previews/` 中该孩子的新抓拍预览。Worker 定期清理超过 7 天的预览。早期版本保存在 `.yami_run/camera_tmp/` 的文件没有孩子归属信息，请在确认用途后按需手动清理。
 > **本地 ⇄ 云端 SaaS 数据迁移**：`python yami.py export -o yami-family.json` / `python yami.py import yami-family.json`（也可在家长端「设置」一键导出/导入）。
 
 ### 方式 B：完整版（Docker PostgreSQL 16 + Neo4j 5，macOS / Linux）
@@ -86,8 +88,12 @@ git clone https://github.com/ThinkMo/yami-companion.git && cd yami-companion && 
 
 ### 前置条件
 - 硬件：ESP-Mosaico S31 开发板 + USB-C 数据线
-- 工具链：安装 [ESP-IDF v5.3+](https://docs.espressif.com/projects/esp-idf/zh_CN/latest/esp32s3/get-started/)（默认路径 `~/esp/esp-idf`）
+- 工具链：安装支持 ESP32-S31 的 ESP-IDF 6.2+，构建前激活其环境。
 - 确保电脑与 Mosaico 连接在**同一局域网 Wi-Fi**
+
+脚本使用仓库中的 `firmware/yami` 源码和固定版本的 ESP-Mosaico SDK，构建应用及配套 UI 包。首次构建需访问 GitHub 和 Espressif 组件仓库。已有同版本 SDK 时，可用 `YAMI_MOSAICO_VIBE_DIR` 指定其目录。
+
+已有桌宠需要更新应用和 UI 包，才能使用待办翻页和番茄钟到点后的确认流程。
 
 ### 一键编译并烧录
 

@@ -226,3 +226,56 @@ def test_phase1_p0_tool_calls_review_queue_and_bounds(client, db_session):
 
     # 4. Logout succeeds cleanly
     assert client.post("/v1/auth/logout", headers=guardian).status_code == 200
+
+
+def test_desk_check_rejects_unknown_device_and_sqlite_pragmas(db_session, tmp_path):
+    import pytest
+    from sqlalchemy import select, text
+    from backend.agent.harness import YamiAgentHarness
+    from backend.db import make_engine
+    from backend.models import Device, Family, Student
+    from backend.services.desk_check import queue_desk_check
+
+    # 1. queue_desk_check must not silently create a fam_a device for an unknown UID
+    with pytest.raises(ValueError, match="device_not_found"):
+        queue_desk_check(db_session, "unknown-hw-uid")
+    assert db_session.scalar(select(Device).where(Device.hardware_uid == "unknown-hw-uid")) is None
+
+    # 2. check_student_at_desk on a family with no bound device returns allowed=False without creating one
+    fam_c = Family(id="fam_c_nobound", name="无设备家庭")
+    stu_c = Student(
+        id="stu_c_nobound",
+        family_id="fam_c_nobound",
+        name="安安",
+        grade=4,
+        graphiti_group_id="grp_c_nobound",
+        camera_consent=True,
+    )
+    db_session.add_all([fam_c, stu_c])
+    db_session.commit()
+
+    harness = YamiAgentHarness()
+    res = harness._execute_tool(
+        db_session,
+        family_id="fam_c_nobound",
+        student_id="stu_c_nobound",
+        name="check_student_at_desk",
+        arguments={},
+    )
+    assert res["allowed"] is False
+    assert res["error"] == "no_bound_device"
+    assert db_session.scalar(select(Device).where(Device.family_id == "fam_c_nobound")) is None
+
+    # 3. File-backed SQLite engine enables foreign_keys, WAL mode, and busy_timeout >= 5000
+    db_file = tmp_path / "wal_check.db"
+    eng = make_engine(f"sqlite:///{db_file}")
+    try:
+        with eng.connect() as conn:
+            fk = conn.execute(text("PRAGMA foreign_keys")).scalar()
+            jm = conn.execute(text("PRAGMA journal_mode")).scalar()
+            bt = conn.execute(text("PRAGMA busy_timeout")).scalar()
+            assert fk == 1
+            assert str(jm).lower() == "wal"
+            assert int(bt) >= 5000
+    finally:
+        eng.dispose()

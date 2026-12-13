@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from backend.config import settings
@@ -16,12 +16,25 @@ def make_engine(database_url: str | None = None):
     url = database_url or settings.database_url
     is_sqlite = url.startswith("sqlite")
     connect_args = {"check_same_thread": False} if is_sqlite else {}
-    return create_engine(
+    eng = create_engine(
         url,
         connect_args=connect_args,
         pool_pre_ping=not is_sqlite,
         future=True,
     )
+    if is_sqlite:
+        is_file_db = url != "sqlite://" and ":memory:" not in url
+
+        @event.listens_for(eng, "connect")
+        def _set_sqlite_pragmas(dbapi_conn, _connection_record):
+            cursor = dbapi_conn.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            if is_file_db:
+                cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.close()
+
+    return eng
 
 
 engine = make_engine()
@@ -46,6 +59,7 @@ def init_db(target_engine=None) -> None:
         "assignments": {"completion_rewarded": boolean},
         "submission_evidence": {"photo_data": "BYTEA" if is_pg else "BLOB"},
         "review_items": {"completed_at": timestamp},
+        "reminders": {"delivery_device_id": "VARCHAR(64)"},
         "dictation_sessions": {"received_at": timestamp, "delivered_at": timestamp, "completed_at": timestamp},
         "dingtalk_class_groups": {"student_rules": "JSON"},
     }

@@ -519,7 +519,7 @@ def build_growth_analytics(
     praise_rows = [
         g
         for g in sorted(growth_rows, key=lambda x: as_utc(x.created_at or now), reverse=True)
-        if g.category in ("teacher_praise", "class_performance") or g.source_kind == "dingtalk_class_group"
+        if g.category == "teacher_praise"
     ]
     subj_counter: dict[str, int] = {}
     month_prefix = f"{target_year:04d}-{target_month:02d}"
@@ -534,7 +534,12 @@ def build_growth_analytics(
                 break
         m_teacher = re.search(r"([\u4e00-\u9fa5]{1,3}老师)", g.evidence) or re.search(r"([\u4e00-\u9fa5]{1,3}老师)", text_blob)
         teacher_name = m_teacher.group(1) if m_teacher else "任课老师"
-        src_label = "家长补录" if "家长补录" in (g.evidence or "") else "钉钉班级群"
+        if g.source_kind == "parent_report" or "家长补录" in (g.evidence or ""):
+            src_label = "家长补录"
+        elif g.source_kind == "dingtalk_class_group" or "班级群" in (g.evidence or ""):
+            src_label = "钉钉班级群"
+        else:
+            src_label = "来源未标注"
         g_ts = g.created_at or now
         g_date = local_day(g_ts, zone).isoformat()
         if g_date.startswith(month_prefix):
