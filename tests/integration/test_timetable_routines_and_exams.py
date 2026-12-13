@@ -19,7 +19,7 @@ def _register(client, account: str):
     return {"Authorization": "Bearer " + res["access_token"]}, res["family"]["id"], res["default_student"]["id"]
 
 
-def test_timetable_combines_with_today_homework_and_prep_hints(client, db_session):
+def test_timetable_combines_with_today_homework_and_prep_hints(client, db_session, monkeypatch):
     headers, fid, sid = _register(client, "tt_parent")
 
     # Save Monday-Friday timetable
@@ -41,6 +41,7 @@ def test_timetable_combines_with_today_homework_and_prep_hints(client, db_sessio
 
     # Add math homework on Monday (2026-11-30) -> Tuesday has 数学, 科学, 美术
     mon = datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr("backend.services.assignments.utcnow", lambda: mon)
     upsert_learning_task(
         db_session,
         family_id=fid,
